@@ -1,0 +1,704 @@
+#!/data/adb/ksu/bin/busybox sh
+export PATH="/system/bin:/vendor/bin:/data/adb/ksu/bin:$PATH"
+
+MOD="/data/adb/modules/gunyah_vtee"
+STATE="/data/adb/gunyah_vtee"
+TS="/data/adb/tricky_store"
+CLIENT="$MOD/bin/vtee_client"
+PROV="$MOD/bin/vtee_provision"
+KBINFO="$MOD/bin/vtee_kbinfo"
+RKPSIGN="$MOD/bin/vtee_rkpsign"
+AR_CONF="$STATE/auto_renew.conf"
+AR_STATE="$STATE/auto_renew.state"
+AR_LOG="$STATE/auto_renew.log"
+AR_PID="$STATE/auto_renew.pid"
+AR_DAEMON="$MOD/bin/vtee_autorenew_daemon.sh"
+AR_COOLDOWN=43200
+CID=10
+PORT=5000
+
+mkdir -p "$STATE"
+chmod 0700 "$STATE"
+
+jstr() {
+  case "$1" in
+    *[\"\\]*|*"$(printf '\n')"*|*"$(printf '\r')"*|*"$(printf '\t')"*)
+      printf '%s' "$1" | awk 'BEGIN{ORS=""} { gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); gsub(/\r/,""); gsub(/\t/,"\\t"); if(NR>1) printf "\\n"; printf "%s",$0 }' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+ar_log() {
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$AR_LOG"
+  if [ -f "$AR_LOG" ]; then
+    _lc=$(wc -l < "$AR_LOG" 2>/dev/null || echo 0)
+    if [ "${_lc:-0}" -gt 80 ]; then
+      tail -n 60 "$AR_LOG" > "$AR_LOG.tmp" && mv -f "$AR_LOG.tmp" "$AR_LOG"
+    fi
+  fi
+  chmod 0600 "$AR_LOG" 2>/dev/null || true
+}
+
+ar_read_conf() {
+  AR_ENABLED=0
+  AR_DAYS=2
+  if [ -r "$AR_CONF" ]; then
+    while IFS='=' read -r _k _v; do
+      case "$_k" in
+        enabled) [ "$_v" = "1" ] && AR_ENABLED=1 || AR_ENABLED=0 ;;
+        days)
+          case "$_v" in
+            ''|*[!0-9]*) ;;
+            *) [ "$_v" -ge 1 ] && [ "$_v" -le 7 ] && AR_DAYS="$_v" ;;
+          esac ;;
+      esac
+    done < "$AR_CONF"
+  fi
+}
+
+ar_read_state() {
+  AR_LAST_CHECK=0
+  AR_LAST_ATTEMPT=0
+  AR_LAST_OK=0
+  AR_LAST_RES=""
+  AR_LAST_MSG=""
+  if [ -r "$AR_STATE" ]; then
+    while IFS='=' read -r _k _v; do
+      case "$_k" in
+        last_check)   AR_LAST_CHECK="${_v:-0}" ;;
+        last_attempt) AR_LAST_ATTEMPT="${_v:-0}" ;;
+        last_ok)      AR_LAST_OK="${_v:-0}" ;;
+        last_result)  AR_LAST_RES="$_v" ;;
+        last_msg)     AR_LAST_MSG="$_v" ;;
+      esac
+    done < "$AR_STATE"
+  fi
+}
+
+ar_write_state() {
+  printf 'last_check=%s\nlast_attempt=%s\nlast_ok=%s\nlast_result=%s\nlast_msg=%s\n' \
+    "${AR_LAST_CHECK:-0}" "${AR_LAST_ATTEMPT:-0}" "${AR_LAST_OK:-0}" \
+    "${AR_LAST_RES:-}" "${AR_LAST_MSG:-}" > "$AR_STATE.tmp"
+  mv -f "$AR_STATE.tmp" "$AR_STATE"
+  chmod 0600 "$AR_STATE" 2>/dev/null || true
+}
+
+asn_to_epoch() {
+  # Convert ASN.1 UTCTime (YYMMDDHHMMSSZ) or GeneralizedTime (YYYYMMDDHHMMSSZ) to UTC epoch seconds
+  awk -v s="$1" 'BEGIN {
+    if (length(s) >= 14 && substr(s,1,2) == "20") {
+      y = substr(s,1,4)+0; mo = substr(s,5,2)+0; d = substr(s,7,2)+0;
+      h = substr(s,9,2)+0; mi = substr(s,11,2)+0; sc = substr(s,13,2)+0;
+    } else if (length(s) >= 12) {
+      y = 2000 + substr(s,1,2)+0; mo = substr(s,3,2)+0; d = substr(s,5,2)+0;
+      h = substr(s,7,2)+0; mi = substr(s,9,2)+0; sc = substr(s,11,2)+0;
+    } else {
+      print 0; exit;
+    }
+    if (mo <= 2) { y -= 1; mo += 12; }
+    era = int(y / 400);
+    yoe = y - era * 400;
+    doy = int((153 * (mo - 3) + 2) / 5) + d - 1;
+    doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy;
+    days = era * 146097 + doe - 719468;
+    printf "%.0f\n", days * 86400 + h * 3600 + mi * 60 + sc;
+  }'
+}
+
+rkpvb2_is_1slot() {
+  grep -q "^rkpvb2 " /proc/modules 2>/dev/null || return 1
+  [ -e /sys/module/rkpvb2/parameters/sig_hex ] || return 1
+  [ "$(cat /sys/module/rkpvb2/parameters/bp_d2i 2>/dev/null)" = "0" ]
+}
+
+sync_rkpvb2_sig() {
+  if [ -w /sys/module/rkpvb2/parameters/sig_hex ] && [ -s "$TS/keybox.xml" ]; then
+    _sh=$("$PROV" --print-rkp-sig "$TS/keybox.xml" 2>/dev/null | tr -dc '0-9a-fA-F' || true)
+    printf '%s\n' "$_sh" > /sys/module/rkpvb2/parameters/sig_hex 2>/dev/null || true
+  fi
+}
+
+do_reprovision() {
+  _rel=$(getprop ro.build.version.release 2>/dev/null)
+  _maj=${_rel%%.*}
+  case "$_maj" in ""|*[!0-9]*) _osver=160000 ;; *) _osver=$((_maj * 10000)) ;; esac
+
+  set -- --os-version "$_osver" --cid "$CID" --port "$PORT"
+  [ -s "$TS/keybox.xml" ] && set -- "$@" --keybox "$TS/keybox.xml"
+  if [ -s "$TS/strongbox_keybox.xml" ]; then
+    set -- "$@" --strongbox-keybox "$TS/strongbox_keybox.xml"
+  elif [ -s "$STATE/strongbox_keybox.xml" ]; then
+    set -- "$@" --strongbox-keybox "$STATE/strongbox_keybox.xml"
+  fi
+  [ -s "$STATE/allowlist.txt" ] && set -- "$@" --allowlist "$STATE/allowlist.txt"
+  if rkpvb2_is_1slot && [ -s "$STATE/rkpvb2_apps" ]; then
+    set -- "$@" --rkp-patchlist "$STATE/rkpvb2_apps"
+  else
+    set -- "$@" --clear-patchlist
+  fi
+  [ -s "$TS/boot_key.bin" ] && set -- "$@" --boot-key "$TS/boot_key.bin"
+  if [ -s "$TS/boot_hash.bin" ]; then
+    set -- "$@" --boot-hash "$TS/boot_hash.bin"
+  else
+    _vb=$(getprop ro.boot.vbmeta.digest 2>/dev/null)
+    [ -n "$_vb" ] && set -- "$@" --boot-hash-hex "$_vb"
+  fi
+  [ -s "$TS/security_patch.txt" ] && set -- "$@" --patch "$TS/security_patch.txt"
+  [ -f "$STATE/strongbox_subca" ] && set -- "$@" --strongbox-subca
+  [ -f "$STATE/rkp_passthrough" ] && set -- "$@" --rkp-passthrough
+  [ -f "$STATE/hide_strongbox" ] && set -- "$@" --hide-strongbox
+  "$PROV" "$@"
+  sync_rkpvb2_sig
+}
+
+kv_from() {
+  case " $1 " in
+    *" $2="*) _kv="${1#*"$2="}"; printf '%s' "${_kv%% *}" ;;
+  esac
+}
+
+cmd_status() {
+  _ping=$("$CLIENT" ping "$CID" "$PORT" 2>&1 || true)
+  _vm_ok="false"
+  case "$_ping" in "PING OK:"*) _vm_ok="true" ;; esac
+  _rtt=$(kv_from "$_ping" rtt)
+  _ecca=$(kv_from "$_ping" ec_ca)
+  _eccerts=$(kv_from "$_ping" ec_certs)
+  _al=$(kv_from "$_ping" allowlist)
+  _pl=$(kv_from "$_ping" patchlist)
+  _rkppatch=$(kv_from "$_ping" rkp_patch)
+  _patch=$(kv_from "$_ping" patch)
+  _rkpp=$(kv_from "$_ping" rkp_pass)
+  _hidesb=$(kv_from "$_ping" hide_sb)
+  _sc=$(kv_from "$_ping" sign_count)
+
+  _vpid=""
+  [ -r "$STATE/vm.pid" ] && read -r _vpid < "$STATE/vm.pid" 2>/dev/null || true
+  _rss=0
+  if [ -n "$_vpid" ] && [ -r "/proc/$_vpid/status" ]; then
+    while read -r _k _v _; do
+      if [ "$_k" = "VmRSS:" ]; then _rss="$_v"; break; fi
+    done < "/proc/$_vpid/status"
+  fi
+
+  _kb='{"ok":false}'
+  [ -s "$TS/keybox.xml" ] && _kb=$("$KBINFO" "$TS/keybox.xml" 2>/dev/null || echo '{"ok":false}')
+
+  _r2_loaded="false"
+  _r2_d2i=0; _r2_ecdsa=0; _r2_dbg=0; _r2_uids=""
+  _r2_win=2000; _r2_grace=0; _r2_armed=0; _r2_warms=0; _r2_wdis=0
+  _r2_slots=0; _r2_sigbytes=0
+  if [ -r "$STATE/rkpvb2_window_ms" ]; then
+    read -r _wtmp < "$STATE/rkpvb2_window_ms" 2>/dev/null || true
+    case "$_wtmp" in ''|*[!0-9]*) ;; *) _r2_win="$_wtmp" ;; esac
+  fi
+  if [ -d /sys/module/rkpvb2/parameters ]; then
+    _r2_loaded="true"
+    _p="/sys/module/rkpvb2/parameters"
+    read -r _r2_d2i < "$_p/d2i_patched" 2>/dev/null || _r2_d2i=0
+    read -r _r2_ecdsa < "$_p/ecdsa_ok" 2>/dev/null || _r2_ecdsa=0
+    read -r _r2_dbg < "$_p/debug" 2>/dev/null || _r2_dbg=0
+    read -r _r2_uids < "$_p/uids" 2>/dev/null || _r2_uids=""
+    read -r _r2_win < "$_p/window_ms" 2>/dev/null || true
+    read -r _r2_grace < "$_p/grace_ms" 2>/dev/null || _r2_grace=0
+    read -r _r2_armed < "$_p/armed_now" 2>/dev/null || _r2_armed=0
+    read -r _r2_warms < "$_p/win_arms" 2>/dev/null || _r2_warms=0
+    read -r _r2_wdis < "$_p/win_disarms" 2>/dev/null || _r2_wdis=0
+    read -r _r2_bpd2i < "$_p/bp_d2i" 2>/dev/null || _r2_bpd2i=0
+    [ "$_r2_bpd2i" = "0" ] && _r2_slots=1 || _r2_slots=2
+    if [ -r "$_p/sig_hex" ]; then
+      read -r _r2_sh < "$_p/sig_hex" 2>/dev/null || _r2_sh=""
+      _r2_sigbytes=$((${#_r2_sh} / 2))
+    fi
+  fi
+  _r2_auto="false"; [ -f "$STATE/rkpvb2_autoload" ] && _r2_auto="true"
+  _r2_res=""; [ -r "$STATE/rkpvb2_last_result" ] && read -r _r2_res < "$STATE/rkpvb2_last_result" 2>/dev/null || true
+  _tainted=0; [ -r /proc/sys/kernel/tainted ] && read -r _tainted < /proc/sys/kernel/tainted 2>/dev/null || true
+
+  _sp_line=""
+  if [ -r "$TS/security_patch.txt" ]; then
+    while read -r _l; do
+      case "$_l" in all=*) _sp_line="${_l#all=}"; break ;; esac
+    done < "$TS/security_patch.txt"
+  fi
+  _f_rkpp="false"; [ -f "$STATE/rkp_passthrough" ] && _f_rkpp="true"
+  _f_hsb="false"; [ -f "$STATE/hide_strongbox" ] && _f_hsb="true"
+  _today=$(date +%Y-%m-%d)
+  _fp=$(getprop ro.build.fingerprint 2>/dev/null)
+
+  ar_read_conf
+  ar_read_state
+  _ar_en="false"; [ "$AR_ENABLED" = "1" ] && _ar_en="true"
+  _ar_alive="false"
+  if [ -r "$AR_PID" ]; then
+    read -r _dpid < "$AR_PID" 2>/dev/null || _dpid=""
+    [ -n "$_dpid" ] && kill -0 "$_dpid" 2>/dev/null && _ar_alive="true"
+  fi
+
+  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"rkpvb2":{"loaded":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s"}}\n' \
+    "$_today" "$(jstr "$_fp")" \
+    "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "${_rkpp:-0}" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
+    "$_kb" \
+    "$_r2_loaded" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
+    "$_f_rkpp" "$_f_hsb" "$_sp_line" \
+    "$_ar_en" "${AR_DAYS:-2}" "$_ar_alive" "${AR_LAST_CHECK:-0}" "${AR_LAST_OK:-0}" "$(jstr "$AR_LAST_RES")" "$(jstr "$AR_LAST_MSG")"
+}
+
+cmd_set_rkp_pass() {
+  if [ "$1" = "1" ]; then
+    touch "$STATE/rkp_passthrough"
+  else
+    rm -f "$STATE/rkp_passthrough"
+  fi
+  do_reprovision
+}
+
+cmd_set_hide_sb() {
+  if [ "$1" = "1" ]; then
+    touch "$STATE/hide_strongbox"
+  else
+    rm -f "$STATE/hide_strongbox"
+  fi
+  do_reprovision
+}
+
+cmd_rkp_sign() {
+  _use_google="${1:-0}"
+  _ep="https://remoteprovisioning.grapheneos.org"
+  [ "$_use_google" = "1" ] && _ep="https://remoteprovisioning.googleapis.com"
+  [ -x "$RKPSIGN" ] || { echo "ERROR: vtee_rkpsign missing"; return 1; }
+
+  _tmp="$STATE/.keybox.new.xml"
+  rm -f "$_tmp"
+  if ! "$RKPSIGN" --out "$_tmp" --endpoint "$_ep" 2>&1; then
+    rm -f "$_tmp"
+    ar_log "ERROR sign failed (endpoint=$_ep)"
+    return 1
+  fi
+
+  _meta=$("$KBINFO" "$_tmp" 2>/dev/null || true)
+  case "$_meta" in
+    *'"ok":true'*) ;;
+    *)
+      echo "ERROR: generated keybox failed validation: $_meta"
+      rm -f "$_tmp"
+      ar_log "ERROR validation failed"
+      return 1 ;;
+  esac
+
+  if [ -f "$TS/keybox.xml" ]; then
+    _bak="$TS/keybox.xml.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -f "$TS/keybox.xml" "$_bak"
+    chmod 0600 "$_bak"
+    echo "Backup: $_bak"
+  fi
+  mv -f "$_tmp" "$TS/keybox.xml"
+  chmod 0600 "$TS/keybox.xml"
+  echo "Installed: $TS/keybox.xml"
+  echo "Meta: $_meta"
+  do_reprovision
+  _ser=$(printf '%s' "$_meta" | sed -n 's/.*"serial":"\([^"]*\)".*/\1/p')
+  _exp=$(printf '%s' "$_meta" | sed -n 's/.*"not_after":"\([^"]*\)".*/\1/p')
+  ar_log "OK signed serial=${_ser:-?} exp=${_exp:-?}"
+  return 0
+}
+
+ar_stop_daemon() {
+  if [ -r "$AR_PID" ]; then
+    read -r _p < "$AR_PID" 2>/dev/null || _p=""
+    [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
+    rm -f "$AR_PID"
+  fi
+}
+
+ar_start_daemon() {
+  if [ -r "$AR_PID" ]; then
+    read -r _p < "$AR_PID" 2>/dev/null || _p=""
+    [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && return 0
+  fi
+  [ -x "$AR_DAEMON" ] && "$AR_DAEMON" live </dev/null >/dev/null 2>&1 &
+}
+
+cmd_set_auto_renew() {
+  ar_read_conf
+  _en="${1:-$AR_ENABLED}"
+  _days="${2:-$AR_DAYS}"
+  [ "$_en" = "1" ] && _en=1 || _en=0
+  case "$_days" in
+    ''|*[!0-9]*) _days="$AR_DAYS" ;;
+    *)
+      [ "$_days" -lt 1 ] && _days=1
+      [ "$_days" -gt 7 ] && _days=7 ;;
+  esac
+  printf 'enabled=%s\ndays=%s\n' "$_en" "$_days" > "$AR_CONF"
+  chmod 0600 "$AR_CONF"
+  if [ "$_en" = "1" ]; then
+    ar_start_daemon
+    ar_log "CONFIG enabled=1 days=$_days"
+  else
+    ar_stop_daemon
+    ar_log "CONFIG enabled=0 days=$_days"
+  fi
+  echo "AUTO_RENEW enabled=$_en days=$_days"
+}
+
+cmd_auto_renew_check() {
+  _mode="${1:-auto}"
+  ar_read_conf
+  ar_read_state
+  _now=$(date +%s)
+  AR_LAST_CHECK="$_now"
+
+  if [ "$_mode" = "auto" ] && [ "$AR_ENABLED" != "1" ]; then
+    echo "SKIP: auto_renew disabled"
+    return 0
+  fi
+
+  _kb=$("$KBINFO" "$TS/keybox.xml" 2>/dev/null || echo '{"ok":false}')
+  case "$_kb" in
+    *'"ok":true'*) ;;
+    *)
+      AR_LAST_RES="error"
+      AR_LAST_MSG="当前凭据无效"
+      ar_write_state
+      ar_log "SKIP invalid active keybox"
+      echo "SKIP: invalid keybox"
+      return 1 ;;
+  esac
+
+  case "$_kb" in
+    *'"rkp":true'*) ;;
+    *)
+      AR_LAST_RES="skip_factory"
+      AR_LAST_MSG="当前为出厂凭据，已跳过"
+      ar_write_state
+      echo "SKIP: factory keybox"
+      return 0 ;;
+  esac
+
+  _na=$(printf '%s' "$_kb" | sed -n 's/.*"not_after":"\([^"]*\)".*/\1/p')
+  _exp_ep=$(asn_to_epoch "$_na")
+  if [ "${_exp_ep:-0}" -le 0 ]; then
+    AR_LAST_RES="error"
+    AR_LAST_MSG="无法解析到期时间"
+    ar_write_state
+    return 1
+  fi
+
+  _rem_sec=$((_exp_ep - _now))
+  _rem_days=$(( (_rem_sec + 86399) / 86400 ))
+  _thresh_sec=$((AR_DAYS * 86400))
+
+  if [ "$_rem_sec" -gt "$_thresh_sec" ]; then
+    AR_LAST_RES="skip_valid"
+    AR_LAST_MSG="剩余 ${_rem_days} 天，未达阈值"
+    ar_write_state
+    echo "OK: remaining=${_rem_days}d > threshold=${AR_DAYS}d (no action)"
+    return 0
+  fi
+
+  # Cooldown guard (12h minimum between renewal attempts to protect UDS quota)
+  _since=$((_now - AR_LAST_ATTEMPT))
+  if [ "$AR_LAST_ATTEMPT" -gt 0 ] && [ "$_since" -lt "$AR_COOLDOWN" ]; then
+    _wait_h=$(( (AR_COOLDOWN - _since + 3599) / 3600 ))
+    AR_LAST_RES="skip_cooldown"
+    AR_LAST_MSG="冷却中（约 ${_wait_h} 小时后再试）"
+    ar_write_state
+    echo "SKIP: cooldown (${_wait_h}h left)"
+    return 0
+  fi
+
+  # Network route check (do not consume cooldown when offline)
+  if ! ip route get 1.1.1.1 >/dev/null 2>&1 && ! ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
+    AR_LAST_RES="offline"
+    AR_LAST_MSG="无网络连接，等待下次检查"
+    ar_write_state
+    ar_log "SKIP offline (remaining=${_rem_days}d)"
+    echo "SKIP: offline"
+    return 0
+  fi
+
+  # Exclusive lock
+  if ! mkdir "$STATE/.auto_renew.lock" 2>/dev/null; then
+    echo "SKIP: already running"
+    return 0
+  fi
+
+  AR_LAST_ATTEMPT="$_now"
+  AR_LAST_RES="running"
+  AR_LAST_MSG="正在签发…"
+  ar_write_state
+  ar_log "START auto renew (remaining=${_rem_days}d <= ${AR_DAYS}d)"
+
+  _sig_out=$(cmd_rkp_sign 0 2>&1)
+  _sig_rc=$?
+  if [ "$_sig_rc" -eq 0 ]; then
+    AR_LAST_OK="$(date +%s)"
+    AR_LAST_RES="ok"
+    AR_LAST_MSG="已自动签发并热更新"
+    ar_write_state
+    rmdir "$STATE/.auto_renew.lock" 2>/dev/null || true
+    echo "RENEWED_OK"
+    return 0
+  else
+    _err_tail=$(printf '%s\n' "$_sig_out" | tail -n 2 | tr '\n' ' ')
+    ar_log "FAIL detail: $_err_tail"
+    AR_LAST_RES="error"
+    AR_LAST_MSG="签发失败，12 小时后重试"
+    ar_write_state
+    rmdir "$STATE/.auto_renew.lock" 2>/dev/null || true
+    echo "RENEW_FAILED: $_err_tail"
+    return 1
+  fi
+}
+
+cmd_auto_renew_log() {
+  cat "$AR_LOG" 2>/dev/null || echo "暂无记录"
+}
+
+cmd_crl_check() {
+  _info=$("$KBINFO" "$TS/keybox.xml" 2>/dev/null)
+  _serial=$(printf '%s' "$_info" | sed -n 's/.*"serial":"\([^"]*\)".*/\1/p')
+  [ -n "$_serial" ] || { echo '{"ok":false,"error":"no serial"}'; return 1; }
+  _tmp="$STATE/.crl_tmp.json"
+  if ! /system/bin/curl -fsSL --max-time 12 "https://android.googleapis.com/attestation/status" -o "$_tmp" 2>/dev/null; then
+    rm -f "$_tmp"
+    echo '{"ok":false,"error":"network error"}'
+    return 1
+  fi
+  _hit=$(grep -i "\"$_serial\"" "$_tmp" | head -n 1 || true)
+  rm -f "$_tmp"
+  if [ -n "$_hit" ]; then
+    printf '{"ok":true,"serial":"%s","revoked":true,"detail":"%s"}\n' "$_serial" "$(jstr "$_hit")"
+  else
+    printf '{"ok":true,"serial":"%s","revoked":false}\n' "$_serial"
+  fi
+}
+
+cmd_list_keyboxes() {
+  printf '['
+  _first=1
+  for _f in \
+    "$TS/keybox.xml" \
+    "$TS"/keybox.xml.bak.* \
+    /storage/emulated/0/Download/*keybox*.xml \
+    /storage/emulated/0/Download/*Keybox*.xml \
+    "/storage/emulated/0/Android/data/org.telegram.group/files/Telegram/Telegram Files/"*.xml; do
+    [ -f "$_f" ] || continue
+    _j=$("$KBINFO" "$_f" 2>/dev/null || true)
+    case "$_j" in *'"ok":true'*) ;; *) continue ;; esac
+    [ "$_first" = "0" ] && printf ','
+    _first=0
+    _act="false"
+    [ "$_f" = "$TS/keybox.xml" ] && _act="true"
+    _bn="${_f##*/}"
+    printf '{"path":"%s","name":"%s","active":%s,"info":%s}' \
+      "$_f" "$_bn" "$_act" "$_j"
+  done
+  printf ']\n'
+}
+
+cmd_use_keybox() {
+  _src="$1"
+  [ -f "$_src" ] || { echo "ERR: file not found: $_src"; return 1; }
+  _j=$("$KBINFO" "$_src" 2>/dev/null || true)
+  printf '%s' "$_j" | grep -q '"ok":true' || { echo "ERR: invalid keybox xml"; return 1; }
+  if [ -f "$TS/keybox.xml" ] && [ "$_src" != "$TS/keybox.xml" ]; then
+    _bak="$TS/keybox.xml.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -f "$TS/keybox.xml" "$_bak"
+    chmod 0600 "$_bak"
+    echo "Backed up to $_bak"
+  fi
+  if [ "$_src" != "$TS/keybox.xml" ]; then
+    cp -f "$_src" "$TS/keybox.xml"
+    chmod 0600 "$TS/keybox.xml"
+  fi
+  do_reprovision
+}
+
+cmd_set_patch() {
+  _d="$1"
+  case "$_d" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *) echo "ERR: format must be YYYY-MM-DD"; return 1 ;;
+  esac
+  _cur_sys=$(getprop ro.build.version.security_patch 2>/dev/null)
+  _d_num=$(printf '%s' "$_d" | tr -d '-')
+  _c_num=$(printf '%s' "$_cur_sys" | tr -d '-')
+  if [ -n "$_c_num" ] && [ "$_d_num" -lt "$_c_num" ]; then
+    echo "ERR: refused downgrade ($_d < $_cur_sys) to protect Android FBE/Keystore2 unlock"
+    return 1
+  fi
+  if [ -f "$TS/security_patch.txt" ]; then
+    cp -f "$TS/security_patch.txt" "$TS/security_patch.txt.bak.$(date +%Y%m%d-%H%M%S)"
+  fi
+  printf '# Updated by gunyah_vtee WebUI\nall=%s\n' "$_d" > "$TS/security_patch.txt"
+  chmod 0644 "$TS/security_patch.txt"
+  do_reprovision
+}
+
+cmd_list_apps() {
+  _al_uids=""
+  if [ -s "$STATE/allowlist.txt" ]; then
+    while read -r _tok _; do
+      case "$_tok" in ""|\#*) continue ;; esac
+      _al_uids="${_al_uids} ${_tok}"
+    done < "$STATE/allowlist.txt"
+  fi
+
+  _r2_pkgs=""
+  if [ -r "$STATE/rkpvb2_apps" ]; then
+    while read -r _p _; do
+      case "$_p" in ""|\#*) continue ;; esac
+      _r2_pkgs="${_r2_pkgs} ${_p}"
+    done < "$STATE/rkpvb2_apps"
+  fi
+
+  pm list packages -3 2>/dev/null | awk -v al_str="$_al_uids" -v r2_str="$_r2_pkgs" '
+    BEGIN {
+      na = split(al_str, a, " "); for (i = 1; i <= na; i++) if (a[i] != "") al[a[i]] = 1;
+      nr = split(r2_str, r, " "); for (i = 1; i <= nr; i++) if (r[i] != "") r2[r[i]] = 1;
+      want["com.google.android.gms"] = 1;
+      want["com.android.vending"] = 1;
+      n = 0;
+    }
+    FNR == NR {
+      sub(/^package:/, ""); gsub(/\r/, "");
+      if ($0 != "") want[$0] = 1;
+      next;
+    }
+    {
+      pkg = $1;
+      if (!(pkg in want) || (pkg in seen)) next;
+      seen[pkg] = 1;
+      uid = $2 % 100000;
+      w = "";
+      if (pkg == "com.zhenxi.hunter") w = "hw_bp_crash";
+      else if (pkg ~ /(game|mihoyo|HoYoverse|tencent\.tmgp|tencent\.ig|netease\.g|riotgames|pubg|kurogame|hypergryph)/) w = "game";
+      printf "%s{\"pkg\":\"%s\",\"uid\":%d,\"in_allowlist\":%s,\"in_rkpvb2\":%s,\"warn\":\"%s\"}", \
+        (n++ ? "," : "["), pkg, uid, (uid in al ? "true" : "false"), (pkg in r2 ? "true" : "false"), w;
+    }
+    END { print (n ? "]" : "[]"); }
+  ' - /data/system/packages.list
+}
+
+cmd_set_allowlist() {
+  _arg="$1"
+  if [ -f "$STATE/allowlist.txt" ]; then
+    cp -f "$STATE/allowlist.txt" "$STATE/allowlist.txt.bak"
+  fi
+  if [ -z "$_arg" ] || [ "$_arg" = "ALL" ]; then
+    rm -f "$STATE/allowlist.txt"
+    echo "Allowlist cleared (all apps routed via EL2 vTEE)"
+  else
+    : > "$STATE/allowlist.txt"
+    _oldifs="$IFS"; IFS=","
+    for _pkg in $_arg; do
+      [ -n "$_pkg" ] || continue
+      _uid=$(awk -v p="$_pkg" '$1==p {print $2; exit}' /data/system/packages.list 2>/dev/null)
+      [ -n "$_uid" ] && printf '%d # %s\n' $((_uid % 100000)) "$_pkg" >> "$STATE/allowlist.txt"
+    done
+    IFS="$_oldifs"
+    chmod 0600 "$STATE/allowlist.txt"
+    echo "Allowlist saved ($(wc -l < "$STATE/allowlist.txt") apps; all others exempted to real QTEE)"
+  fi
+  do_reprovision
+}
+
+cmd_rkpvb2_set_apps() {
+  _arg="$1"
+  if [ -f "$STATE/rkpvb2_apps" ]; then
+    cp -f "$STATE/rkpvb2_apps" "$STATE/rkpvb2_apps.bak"
+  fi
+  : > "$STATE/rkpvb2_apps"
+  _uids=""
+  _oldifs="$IFS"; IFS=","
+  for _pkg in $_arg; do
+    [ -n "$_pkg" ] || continue
+    printf '%s\n' "$_pkg" >> "$STATE/rkpvb2_apps"
+    _u=$(awk -v p="$_pkg" '$1==p {print $2; exit}' /data/system/packages.list 2>/dev/null)
+    [ -n "$_u" ] && _uids="${_uids:+$_uids,}$_u"
+  done
+  IFS="$_oldifs"
+  chmod 0600 "$STATE/rkpvb2_apps"
+  if rkpvb2_is_1slot; then
+    if [ -s "$STATE/rkpvb2_apps" ]; then
+      "$PROV" --only-patchlist "$STATE/rkpvb2_apps" >/dev/null 2>&1 || true
+    else
+      "$PROV" --only-clear-patchlist >/dev/null 2>&1 || true
+    fi
+  fi
+  if [ -w /sys/module/rkpvb2/parameters/uids ]; then
+    printf '%s\n' "$_uids" > /sys/module/rkpvb2/parameters/uids
+    echo "LIVE_UPDATED uids=$_uids"
+  else
+    echo "SAVED_FOR_BOOT uids=$_uids (rkpvb2 not currently loaded)"
+  fi
+}
+
+cmd_rkpvb2_set_debug() {
+  _v="${1:-0}"
+  if [ -w /sys/module/rkpvb2/parameters/debug ]; then
+    printf '%s\n' "$_v" > /sys/module/rkpvb2/parameters/debug
+    echo "debug=$_v"
+  else
+    echo "rkpvb2 not loaded"
+    return 1
+  fi
+}
+
+cmd_rkpvb2_set_window() {
+  _v=$(printf '%s' "${1:-2000}" | tr -dc '0-9')
+  [ -n "$_v" ] || _v=2000
+  [ "$_v" -gt 60000 ] && _v=60000
+  printf '%s\n' "$_v" > "$STATE/rkpvb2_window_ms"
+  chmod 0644 "$STATE/rkpvb2_window_ms"
+  if [ -w /sys/module/rkpvb2/parameters/window_ms ]; then
+    printf '%s\n' "$_v" > /sys/module/rkpvb2/parameters/window_ms
+    echo "LIVE_UPDATED window_ms=$_v"
+  else
+    echo "SAVED_FOR_BOOT window_ms=$_v"
+  fi
+}
+
+cmd_rkpvb2_set_autoload() {
+  if [ "$1" = "1" ]; then
+    rm -f "$STATE/rkpvb2_guard"
+    touch "$STATE/rkpvb2_autoload"
+    echo "autoload=1"
+  else
+    rm -f "$STATE/rkpvb2_autoload" "$STATE/rkpvb2_guard"
+    echo "autoload=0"
+  fi
+}
+
+cmd_rkpvb2_log() {
+  cat "$STATE/rkpvb2_boot.log" 2>/dev/null || echo "(empty)"
+}
+
+case "$1" in
+  status)               cmd_status ;;
+  reprovision)          do_reprovision ;;
+  set-rkp-pass)         cmd_set_rkp_pass "$2" ;;
+  set-hide-sb)          cmd_set_hide_sb "$2" ;;
+  rkp-sign)             cmd_rkp_sign 0 ;;
+  rkp-renew)            cmd_rkp_sign 1 ;;
+  set-auto-renew)       cmd_set_auto_renew "$2" "$3" ;;
+  auto-renew-check)     cmd_auto_renew_check "${2:-auto}" ;;
+  auto-renew-log)       cmd_auto_renew_log ;;
+  crl-check)            cmd_crl_check ;;
+  list-keyboxes)        cmd_list_keyboxes ;;
+  use-keybox)           cmd_use_keybox "$2" ;;
+  set-patch)            cmd_set_patch "$2" ;;
+  list-apps)            cmd_list_apps ;;
+  set-allowlist)        cmd_set_allowlist "$2" ;;
+  rkpvb2-set-apps)      cmd_rkpvb2_set_apps "$2" ;;
+  rkpvb2-set-debug)     cmd_rkpvb2_set_debug "$2" ;;
+  rkpvb2-set-window)    cmd_rkpvb2_set_window "$2" ;;
+  rkpvb2-set-autoload)  cmd_rkpvb2_set_autoload "$2" ;;
+  rkpvb2-load)          "$MOD/rkpvb2/load.sh" manual ;;
+  rkpvb2-log)           cmd_rkpvb2_log ;;
+  *)
+    echo "Usage: vtee_ctl.sh {status|reprovision|set-rkp-pass|set-hide-sb|rkp-sign|rkp-renew|set-auto-renew|auto-renew-check|auto-renew-log|crl-check|list-keyboxes|use-keybox|set-patch|list-apps|set-allowlist|rkpvb2-set-apps|rkpvb2-set-debug|rkpvb2-set-window|rkpvb2-set-autoload|rkpvb2-load|rkpvb2-log}"
+    exit 1 ;;
+esac

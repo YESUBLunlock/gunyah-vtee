@@ -1,0 +1,3 @@
+allow vendor_hal_keymint_qti vendor_hal_keymint_qti vsock_socket { create connect read write sendto recvfrom getopt setopt getattr shutdown }
+allow vendor_hal_keymint_strongbox vendor_hal_keymint_strongbox vsock_socket { create connect read write sendto recvfrom getopt setopt getattr shutdown }
+allow vendor_hal_soter_qti vendor_hal_soter_qti vsock_socket { create connect read write sendto recvfrom getopt setopt getattr shutdown }

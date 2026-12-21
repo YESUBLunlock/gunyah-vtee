@@ -1,0 +1,7 @@
+*/build/
+dist/
+04_webui_src/node_modules/
+04_webui_src/dist/
+04_webui_src/*.tsbuildinfo
+*.bak
+*.log

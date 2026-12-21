@@ -1,0 +1,6 @@
+id=gunyah_vtee
+name=Gunyah EL2 Virtual TEE (Zero-Ptrace KeyMint Shim)
+version=v2.0
+versionCode=200
+author=local
+description=Gunyah EL2 Protected VM Virtual TEE + NoMount KeyMint V3 NDK Shim for SM8750 (QTEE + NXP StrongBox)
