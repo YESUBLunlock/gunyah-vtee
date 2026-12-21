@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import AnimatedModal from "./AnimatedModal";
+import AnimatedToast from "./AnimatedToast";
 import {
   AppEntry,
   CrlResult,
@@ -252,10 +253,20 @@ export default function VteeDashboard() {
   const [logText, setLogText] = useState("");
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toastSeq, setToastSeq] = useState(0);
   const toastTimer = useRef<number | null>(null);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimer.current) {
+      window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    }
+    setToastMsg(null);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
+    setToastSeq((n) => n + 1);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToastMsg(null), 2400);
   }, []);
@@ -2708,18 +2719,13 @@ export default function VteeDashboard() {
         </main>
       </div>
 
-      {/* Toast with PJSK fade-scale entrance */}
-      {toastMsg && (
-        <div
-          className="fixed left-4 right-4 bottom-[calc(0.85rem+env(safe-area-inset-bottom))] mx-auto max-w-sm px-3.5 py-2 rounded-lg text-xs font-medium text-center z-[70] shadow-lg animate-fade-scale"
-          style={{
-            backgroundColor: "var(--ink-primary)",
-            color: "var(--bg-panel)",
-          }}
-        >
-          {toastMsg}
-        </div>
-      )}
+      {/* Smooth bottom-aligned animated toast */}
+      <AnimatedToast
+        message={toastMsg}
+        seq={toastSeq}
+        sidebarOffsetClass={sidebarCollapsed ? "lg:pl-[64px]" : "lg:pl-[206px]"}
+        onDismiss={dismissToast}
+      />
     </div>
   );
 }
