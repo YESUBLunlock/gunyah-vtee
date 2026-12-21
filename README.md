@@ -2,8 +2,9 @@
 
 **English** | [简体中文](README_ZH.md) | [Русский](README_RU.md)
 
-> **Disclaimer**
-> Provided as-is with no guarantee that it will work on your device, kernel, or ROM. It depends heavily on AVF, Gunyah/KVM, your Android KeyMint HAL version, vendor ELF layout, and kernel ABI. All source code is included so you can modify and rebuild it yourself.
+> [!IMPORTANT]
+> **Not guaranteed to work out of the box on your device or ROM. Full source code is provided so you can modify and rebuild it yourself.**
+> (Depends on AVF, Gunyah/KVM, KeyMint HAL version, vendor ELF layout, and kernel ABI.)
 
 ---
 

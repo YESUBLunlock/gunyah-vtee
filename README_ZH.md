@@ -2,8 +2,9 @@
 
 [English](README.md) | **简体中文** | [Русский](README_RU.md)
 
-> **说明**
-> 本项目按原样提供，**不保证**能在你的机型、内核或系统上正常使用。它强依赖 AVF、Gunyah/KVM、KeyMint HAL 版本、厂商库 ELF 布局和内核 ABI。完整源码都放在仓库里，有需要可以自己改了重编。
+> [!IMPORTANT]
+> **不保证能在你的机型或系统上正常使用，但完整源码已全部提供，可以自己修改并重新编译。**
+> （受 AVF、Gunyah/KVM、KeyMint HAL 版本、厂商库 ELF 布局和内核 ABI 影响。）
 
 ---
 
