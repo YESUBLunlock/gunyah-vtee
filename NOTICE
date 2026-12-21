@@ -1,0 +1,6 @@
+gunyah-vtee
+Copyright 2026 YESUBLunlock
+
+Licensed under the Apache License, Version 2.0 (the "License").
+When redistributing modified versions, retain attribution to the original author (YESUBLunlock) and state significant changes made to the files.
+Note: Optional Linux kernel module sources under 02_rkpvb2_lkm/ are licensed under GPL.

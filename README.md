@@ -132,3 +132,9 @@ $CTL set-auto-renew 1 2            # Auto-renew when <= 2 days left
 - **Logs**: `/data/adb/gunyah_vtee/boot.log`, `/data/adb/gunyah_vtee/vm.log`, `logcat -d -s vtee_hal_shim`.
 - **Health check**: `/data/adb/modules/gunyah_vtee/bin/vtee_client ping 10 5000`.
 - **Recovery**: Disable or remove the module in KernelSU Manager and reboot. Stock `/vendor` files are not modified on disk.
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE)). Optional kernel module sources under `02_rkpvb2_lkm/` are GPL.

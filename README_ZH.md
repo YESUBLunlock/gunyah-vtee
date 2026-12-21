@@ -129,3 +129,9 @@ $CTL set-auto-renew 1 2            # 剩余 <= 2 天自动续签
 - **日志**：`/data/adb/gunyah_vtee/boot.log`、`/data/adb/gunyah_vtee/vm.log`、`logcat -d -s vtee_hal_shim`。
 - **连通测试**：`/data/adb/modules/gunyah_vtee/bin/vtee_client ping 10 5000`。
 - **回退**：系统分区原厂库没被直接改写，在 KernelSU 停用或卸载模块后重启就能恢复。
+
+---
+
+## 开源协议
+
+本项目采用 [Apache License 2.0](LICENSE)（详见 [NOTICE](NOTICE)），允许二改与分发，需保留原作者署名并标明改动处。`02_rkpvb2_lkm/` 下的可选内核模块源码遵循 GPL。

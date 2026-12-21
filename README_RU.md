@@ -129,3 +129,9 @@ $CTL set-auto-renew 1 2            # Автопродление за <= 2 дня
 - **Логи**: `/data/adb/gunyah_vtee/boot.log`, `/data/adb/gunyah_vtee/vm.log`, `logcat -d -s vtee_hal_shim`.
 - **Проверка**: `/data/adb/modules/gunyah_vtee/bin/vtee_client ping 10 5000`.
 - **Откат**: отключите или удалите модуль в KernelSU Manager и перезагрузитесь; оригиналы в `/vendor` на диске не изменяются.
+
+---
+
+## Лицензия
+
+Проект распространяется под лицензией [Apache License 2.0](LICENSE) (см. [NOTICE](NOTICE)) — допускаются изменения и распространение с указанием автора и внесённых правок. Опциональный модуль ядра в `02_rkpvb2_lkm/` — GPL.
