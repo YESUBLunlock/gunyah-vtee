@@ -138,3 +138,7 @@ $CTL set-auto-renew 1 2            # Auto-renew when <= 2 days left
 ## License
 
 Licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE) (see [NOTICE](NOTICE)) — modifications to existing files must be shared under MPL-2.0 when distributed, with the source repository link retained; newly added separate files are not affected. Optional kernel module sources under `02_rkpvb2_lkm/` are GPL.
+
+## Contact
+
+- Email: [quadada819919@gmail.com](mailto:quadada819919@gmail.com)

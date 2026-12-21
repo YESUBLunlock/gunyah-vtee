@@ -135,3 +135,7 @@ $CTL set-auto-renew 1 2            # 剩余 <= 2 天自动续签
 ## 开源协议
 
 本项目采用 [Mozilla Public License 2.0 (MPL-2.0)](LICENSE)（详见 [NOTICE](NOTICE)），允许二改与分发：对原有文件的修改在分发时需按 MPL-2.0 公开并保留源仓库出处链接，独立新增文件不受传染。`02_rkpvb2_lkm/` 下的可选内核模块源码遵循 GPL。
+
+## 联系方式
+
+- 邮箱：[quadada819919@gmail.com](mailto:quadada819919@gmail.com)
