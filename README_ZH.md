@@ -134,4 +134,4 @@ $CTL set-auto-renew 1 2            # 剩余 <= 2 天自动续签
 
 ## 开源协议
 
-本项目采用 [Apache License 2.0](LICENSE)（详见 [NOTICE](NOTICE)），允许二改与分发，需保留原作者署名并标明改动处。`02_rkpvb2_lkm/` 下的可选内核模块源码遵循 GPL。
+本项目采用 [Apache License 2.0](LICENSE)（详见 [NOTICE](NOTICE)），允许二改与分发，需保留源仓库出处链接并标明改动处。`02_rkpvb2_lkm/` 下的可选内核模块源码遵循 GPL。

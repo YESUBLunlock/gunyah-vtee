@@ -137,4 +137,4 @@ $CTL set-auto-renew 1 2            # Auto-renew when <= 2 days left
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE)). Optional kernel module sources under `02_rkpvb2_lkm/` are GPL.
+Licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE)) — modifications and redistribution are permitted as long as the source repository link is retained and significant changes are noted. Optional kernel module sources under `02_rkpvb2_lkm/` are GPL.
