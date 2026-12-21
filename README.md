@@ -1,167 +1,133 @@
-# gunyah-vtee (EL2 Protected VM Edition)
+# gunyah-vtee (EL2 VM Edition)
 
 **English** | [简体中文](README_ZH.md) | [Русский](README_RU.md)
 
 > **Disclaimer**
-> This project is provided **as-is**, with **no guarantee** that it will work properly on your device, kernel, or ROM. Compatibility strongly depends on SoC hypervisor support (Gunyah / KVM), AVF availability, Android KeyMint HAL version, vendor ELF layout, and kernel ABI. Complete source code is provided so you can inspect, modify, and rebuild every component for your own device.
+> Provided as-is with no guarantee that it will work on your device, kernel, or ROM. It depends heavily on AVF, Gunyah/KVM, your Android KeyMint HAL version, vendor ELF layout, and kernel ABI. All source code is included so you can modify and rebuild it yourself.
 
 ---
 
-## 1. Overview
+## 1. What This Is
 
-`gunyah-vtee` runs a Virtual TEE attestation signer inside a hardware-isolated **Gunyah EL2 Protected VM** (`crosvm` + `microdroid_kernel` + minimal Bionic initramfs), communicating with the Android Vendor KeyMint / RKP / Soter HAL over `AF_VSOCK`.
+`gunyah-vtee` moves a KeyMint attestation certificate signer (`vtee_guest`, using OpenSSL 3) into a Gunyah EL2 VM (`crosvm` + `microdroid_kernel` + minimal initramfs) and talks to it from the vendor KeyMint / RKP / Soter HAL over `AF_VSOCK`.
 
-Key design properties:
-- **Hardware EL2 isolation**: Attestation CA private keys live strictly inside the protected VM guest memory, unreachable from normal Android userspace or host `/proc`.
-- **Zero `ptrace`, zero Zygisk, zero `keystore2` injection**: Interception happens inside the Vendor KeyMint / StrongBox / Soter HAL process via static ELF `DT_NEEDED` injection and dynamic symbol redirection (`AIBinder_Class_define` -> `VTEE_Binder_Cls_defin`).
-- **Real hardware key generation**: Non-attestation key generation and cryptographic operations continue to execute on real hardware silicon (QTEE / StrongBox); only attestation leaf certificate signing and optional VTAK/Soter paths are delegated to the EL2 VM.
-- **Standalone RKP self-signer & auto-renewal (Qualcomm QTEE)**: Includes a zero-dependency C tool (`vtee_rkpsign` + `kmcli`) to mint RKP `keybox.xml` via QTEE command `0x3122` with a guarded periodic renewal daemon.
-- **KernelSU Manager WebUI**: React 19 + TypeScript + Tailwind CSS v4 control panel for status, keybox switching, patch-date management, per-app allowlist, RKP renewal, and optional `rkpvb2` controls.
+What it actually does:
+- Keeps the signer process and CA key inside the EL2 VM instead of running as a normal Android process.
+- Hooks inside the vendor HAL process by adding `libvtee_hal_shim.so` to `DT_NEEDED` and redirecting `AIBinder_Class_define` -> `VTEE_Binder_Cls_defin` (no `ptrace`, no Zygisk, no `keystore2` injection).
+- Passes normal key operations through to the stock HAL; when `generateKey` includes an attestation challenge, it strips the challenge so the stock HAL creates the keypair, then extracts the SPKI and asks `vtee_guest` to sign the attestation leaf cert and return the chain.
+- Includes `vtee_rkpsign` + `kmcli` for Qualcomm QTEE RKP `keybox.xml` minting (via QTEE command `0x3122`) and a simple periodic auto-renew script.
+- Includes a KernelSU Manager WebUI (`04_webui_src/`).
 
 ---
 
-## 2. Architecture
+## 2. Data Flow
 
 ```text
 App / Framework
-   │  Binder IPC
+   │  Binder
    ▼
-keystore2 (untouched, uninjected)
+keystore2 (unmodified)
    │  AIDL IKeyMintDevice / IRemotelyProvisionedComponent
    ▼
-Vendor HAL Process (keymint-service-qti / strongbox / soter)
+Vendor HAL (keymint-service-qti / strongbox / soter)
    ├─ Patched *-V3-ndk.so (DT_NEEDED: libvtee_hal_shim.so)
-   ├─ libvtee_hal_shim.so (zero libcrypto; links libbinder_ndk + liblog only)
-   │     ├─ Strips attestation challenge -> real HW generates keypair + SPKI
-   │     └─ Sends SPKI + KeyParameters over AF_VSOCK (CID=10, port=5000)
+   ├─ libvtee_hal_shim.so (links libbinder_ndk + liblog only)
+   │     ├─ Strips attestation challenge -> stock HAL generates keypair + SPKI
+   │     └─ Sends SPKI + KeyParameters via AF_VSOCK (CID=10, port=5000)
    ▼
-/dev/vhost-vsock ──► Gunyah EL2 Protected VM (crosvm + microdroid_kernel)
+/dev/vhost-vsock ──► Gunyah VM (crosvm + microdroid_kernel)
                         └─ /init = vtee_guest (OpenSSL 3)
-                             ├─ Signs X.509 Key Attestation leaf (OID 1.3.6.1.4.1.11129.2.1.17)
-                             ├─ Builds RootOfTrust (verifiedBootKey, deviceLocked=TRUE, VERIFIED)
-                             ├─ Optional StrongBox SubCA & VTAK sealing
-                             ├─ Optional per-app allowlist & RKP cert[1] patchlist
-                             └─ Returns signed certificate chain to HAL shim
+                             ├─ Signs X.509 attestation leaf (OID 1.3.6.1.4.1.11129.2.1.17)
+                             ├─ Sets RootOfTrust (verifiedBootKey, deviceLocked=TRUE, VERIFIED)
+                             ├─ Optional StrongBox SubCA, VTAK, Soter, allowlist, RKP patchlist
+                             └─ Returns cert chain to HAL shim
 ```
 
 ---
 
-## 3. Hardware & Software Prerequisites
+## 3. Requirements
 
-| Component | Requirement | Notes |
+| Item | Requirement | Notes |
 | :--- | :--- | :--- |
-| Architecture | `arm64-v8a` (`aarch64`) | ARMv8-A+ |
-| Android Version | Android 14 – 16 | Requires AVF (`com.android.virt` APEX) |
-| Hypervisor | `/dev/gunyah` + `/dev/vhost-vsock` | Default target is Qualcomm SM8650 / SM8750; Pixel/MediaTek require changing `crosvm` to `--hypervisor kvm` (untested) |
-| AVF Artifacts | `/apex/com.android.virt/bin/crosvm` & `microdroid_kernel` | Must not be stripped or blocked by OEM bootloader |
-| Root Manager | KernelSU / KernelSU Next | Required for vendor file mounting, SELinux patching, and VM launch |
-| QTEE Self-Signer | `/vendor/lib64/libkeymasterdeviceutils.so` | Qualcomm only; other SoCs use imported `keybox.xml` |
-| `rkpvb2.ko` (optional) | Kernel BTF (`/sys/kernel/btf/vmlinux`) + LKM load permission | Strictly bound to kernel struct offsets and kCFI hashes; optional |
+| Arch | `arm64-v8a` (`aarch64`) | ARMv8-A+ |
+| Android | Android 14 – 16 | Needs AVF (`com.android.virt` APEX) |
+| Hypervisor | `/dev/gunyah` + `/dev/vhost-vsock` | Built and tested on Qualcomm SM8750; non-Qualcomm needs `--hypervisor kvm` (untested) |
+| AVF files | `/apex/com.android.virt/bin/crosvm` & `microdroid_kernel` | Must exist and be usable on the ROM |
+| Root | KernelSU / KernelSU Next | Needed for mounting vendor libs, SELinux rules, and starting `crosvm` |
+| QTEE RKP signer | `/vendor/lib64/libkeymasterdeviceutils.so` | Qualcomm only; otherwise put your own `keybox.xml` in `/data/adb/tricky_store/` |
+| `rkpvb2.ko` (optional) | `/sys/kernel/btf/vmlinux` + LKM loading | Tied to exact kernel struct offsets and kCFI hashes; skip if not needed |
 
-> If your device lacks AVF / Gunyah / KVM, use the companion Host-OS edition (`vtee-host`) instead.
+> If your phone does not have AVF / Gunyah / KVM, check out the Host-OS version (`vtee-host`).
 
 ---
 
-## 4. Repository Layout
+## 4. Layout
 
 ```text
 .
 ├── 01_el2_vtee/
-│   ├── vtee_guest.c            # EL2 VM /init server (X.509/DER attestation, VTAK, Soter, allowlist)
-│   ├── vtee_proto.h            # Packed binary RPC protocol v8 (opcodes & structs)
-│   ├── libvtee_hal_shim.c      # Zero-libcrypto Vendor HAL Binder interposer
-│   ├── km_parcel.h             # AIDL IKeyMintDevice parcel parser/rewriter & X.509 SPKI extractor
-│   ├── rkpvb2_der.h            # In-place DER/CBOR RKP cert[1] vb_state patcher
-│   ├── vtee_client.c           # AF_VSOCK verifier & controller (ping / attest / shutdown)
-│   ├── vtee_provision.c        # Config, keybox.xml, RoT, allowlist & patchlist provisioner
-│   ├── vtee_kbinfo.c           # Keybox & RKP CBOR metadata inspector (JSON output)
-│   ├── patch_keymint_ndk.py    # ELF64 DT_NEEDED + symbol redirect patcher
-│   ├── test_shim_dlopen.c      # Bionic linker64 verification helper
+│   ├── vtee_guest.c            # VM /init signer (X.509/DER attestation, VTAK, Soter, allowlist)
+│   ├── vtee_proto.h            # Binary RPC protocol v8
+│   ├── libvtee_hal_shim.c      # Vendor HAL Binder shim
+│   ├── km_parcel.h             # AIDL IKeyMintDevice parcel parser/rewriter & SPKI extractor
+│   ├── rkpvb2_der.h            # In-place DER/CBOR patcher for RKP cert[1]
+│   ├── vtee_client.c           # AF_VSOCK test/control client (ping / attest / shutdown)
+│   ├── vtee_provision.c        # Sends config, keybox.xml, RoT, allowlist & patchlist
+│   ├── vtee_kbinfo.c           # Prints keybox & RKP metadata as JSON
+│   ├── patch_keymint_ndk.py    # ELF64 patcher (DT_NEEDED + symbol rename)
+│   ├── test_shim_dlopen.c      # linker64 dlopen test helper
 │   └── build.sh                # Compiles binaries, patches vendor libs, packs vtee_initrd.cpio
-├── 02_rkpvb2_lkm/
-│   ├── rkpvb2.c                # Optional out-of-tree LKM (1-slot / 2-slot HWBP RKP cert[1] verifier helper)
-│   ├── rkpvb_sym.c             # Symbol/address helper
-│   ├── lkmloader.c             # finit_module / init_module loader
-│   ├── build_rkpvb2.sh         # Builds .ko with ZERO_FP_NEON, ZERO_X18, and kCFI verification
-│   └── load.sh                 # Safe loader with boot guard
-├── 03_rkp_signer/
-│   ├── vtee_rkpsign.c          # Standalone RKP keybox.xml signer (libc + libdl only)
-│   ├── kmcli.c                 # Qualcomm QTEE KeymasterUtils::send_cmd(0x3122) CLI
-│   ├── vtee_ctl.sh             # Unified JSON status & management backend for WebUI/CLI
-│   ├── vtee_autorenew_daemon.sh# Periodic RKP expiry watcher (6h check, 12h cooldown)
-│   └── build_rkpsign.sh
-├── 04_webui_src/               # React 19 + TypeScript + Tailwind CSS v4 + Vite 6 WebUI source
-├── 05_ksu_module/              # KernelSU module scripts, sepolicy.rule, and prebuilt webroot/
-├── build_all.sh                # Full build orchestrator
-└── BUILD_FROM_SCRATCH.md       # Low-level step-by-step build notes
+├── 02_rkpvb2_lkm/              # Optional kernel-specific LKM for RKP cert[1]
+├── 03_rkp_signer/              # Qualcomm RKP signer (vtee_rkpsign, kmcli), vtee_ctl.sh, auto-renew
+├── 04_webui_src/               # React + TypeScript + Tailwind WebUI source
+├── 05_ksu_module/              # KSU module scripts, sepolicy.rule, prebuilt webroot/
+├── build_all.sh                # Build script
+└── BUILD_FROM_SCRATCH.md       # Step-by-step build notes
 ```
 
 ---
 
-## 5. Building from Scratch
+## 5. Build
 
-### Prerequisites (on-device ARM64 Linux/Termux or cross-compile host)
-- `clang`, `ld.lld`, `aarch64-linux-android-clang`, `python3`, `cpio`
-- OpenSSL 3 headers & `libcrypto.so.3` (depending only on `libc.so` + `libdl.so`)
-- `nodejs` + `npm` (only if rebuilding `04_webui_src/`)
+Needs `clang`, `ld.lld`, `aarch64-linux-android-clang`, `python3`, `cpio`, OpenSSL 3 (`libcrypto.so.3`), and optionally `node`/`npm` for the WebUI.
 
-### Build Steps
 ```bash
-# 1. Build EL2 guest, host tools, HAL shim, initrd, and RKP signer
 bash build_all.sh
 
-# 2. (Optional) Rebuild WebUI
+# Optional: rebuild WebUI
 cd 04_webui_src && npm ci && npm run build
 ```
 
-> Reference baseline in `01_el2_vtee/build.sh` pulls stock vendor libraries from `/vendor/lib64/` (KeyMint V3, RKP V3, Soter V1) and `/odm/bin/hw/` (NXP StrongBox) on a Qualcomm SM8750 Android 16 device. Adjust target paths if your device uses different HAL versions or StrongBox vendors.
+`01_el2_vtee/build.sh` reads stock KeyMint V3, RKP V3, Soter V1 from `/vendor/lib64/` and NXP StrongBox from `/odm/bin/hw/` (matching an SM8750 Android 16 ROM). Edit those paths if your device differs.
 
 ---
 
-## 6. Runtime Configuration & CLI
+## 6. Config & CLI
 
-Module files live under `/data/adb/modules/gunyah_vtee/`, persistent runtime state under `/data/adb/gunyah_vtee/`, and credentials under `/data/adb/tricky_store/`:
-- `/data/adb/tricky_store/keybox.xml` — TEE ECDSA/RSA keybox
-- `/data/adb/tricky_store/strongbox_keybox.xml` — optional dedicated StrongBox keybox
-- `/data/adb/tricky_store/boot_key.bin` — 32-byte verifiedBootKey (binary or 64-char hex)
-- `/data/adb/tricky_store/boot_hash.bin` — 32-byte verifiedBootHash (falls back to `ro.boot.vbmeta.digest`)
-- `/data/adb/tricky_store/security_patch.txt` — patch levels (`all=YYYY-MM-DD`, or `system=`/`vendor=`/`boot=`)
+Module dir: `/data/adb/modules/gunyah_vtee/`  
+State dir: `/data/adb/gunyah_vtee/`  
+Credentials read from `/data/adb/tricky_store/`:
+- `keybox.xml` (and optional `strongbox_keybox.xml`)
+- `boot_key.bin` / `boot_hash.bin` (falls back to `ro.boot.vbmeta.digest`)
+- `security_patch.txt` (e.g. `all=2026-11-01`, or `system=`/`vendor=`/`boot=`)
 
-Common control commands:
 ```bash
 CTL=/data/adb/modules/gunyah_vtee/bin/vtee_ctl.sh
 
-$CTL status                        # Full JSON status (VM RTT, keybox metadata, flags, auto-renew)
-$CTL reprovision                   # Hot-reload config & keybox into running EL2 VM
-$CTL set-allowlist pkg1,pkg2       # Route only listed packages via EL2 VM (ALL = all apps)
-$CTL set-hide-sb 1                 # Hide StrongBox (returns HARDWARE_TYPE_UNAVAILABLE)
-$CTL set-rkp-pass 0                # Block/allow RKP getHardwareInfo passthrough
-$CTL rkp-sign                      # Mint fresh RKP keybox.xml via QTEE (GrapheneOS proxy)
-$CTL set-auto-renew 1 2            # Enable auto-renew when <= 2 days remain
+$CTL status                        # JSON status
+$CTL reprovision                   # Reload config & keybox into running VM
+$CTL set-allowlist pkg1,pkg2       # Limit to specific packages (ALL = all apps)
+$CTL set-hide-sb 1                 # Hide StrongBox
+$CTL set-rkp-pass 0                # Block/allow RKP getHardwareInfo
+$CTL rkp-sign                      # Mint RKP keybox.xml via QTEE
+$CTL set-auto-renew 1 2            # Auto-renew when <= 2 days left
 ```
 
 ---
 
-## 7. Porting to Another Device
+## 7. Porting Notes & Troubleshooting
 
-1. **Hypervisor check**: Verify `/apex/com.android.virt/bin/crosvm`, `/apex/com.android.virt/etc/fs/microdroid_kernel`, `/dev/vhost-vsock`, and `/dev/gunyah` (or `/dev/kvm`).
-2. **HAL libraries & service names**: Inspect `ps -AZ` and `/proc/<hal_pid>/maps` on the target device to identify the exact `keymint-V*-ndk.so` / `rkp-V*-ndk.so` files, SELinux domains (`sepolicy.rule`), and `init.svc.*` names (`post-mount.sh`, `service.sh`).
-3. **Optional `rkpvb2.ko`**: Never load a `.ko` built for another kernel. Extract exact `struct task_struct` / `binder_transaction` / `cred` offsets from the target device's `/sys/kernel/btf/vmlinux`, verify all 16 kCFI type hashes against kernel symbols, and recompile with `build_rkpvb2.sh`. Skip `rkpvb2` completely if you do not need local RKP `cert[1]` patching.
-
----
-
-## 8. Troubleshooting
-
-- **Check logs**:
-  - Boot & provisioning log: `/data/adb/gunyah_vtee/boot.log`
-  - EL2 VM serial output: `/data/adb/gunyah_vtee/vm.log`
-  - HAL interposer logcat: `logcat -d -s vtee_hal_shim`
-- **Verify shim loaded in HALs**:
-  ```bash
-  grep libvtee_hal_shim /proc/$(pidof android.hardware.security.keymint-service-qti)/maps
-  ```
-- **Verify EL2 VM responsiveness**:
-  ```bash
-  /data/adb/modules/gunyah_vtee/bin/vtee_client ping 10 5000
-  ```
-- **Clean recovery**: Disable/remove `/data/adb/modules/gunyah_vtee` in KernelSU Manager and reboot; stock `/vendor` libraries are never modified on disk.
+- **Adapting to another phone**: Check `ps -AZ` and `/proc/<hal_pid>/maps` for your actual `keymint-V*-ndk.so` / `rkp-V*-ndk.so`, SELinux domain names (`sepolicy.rule`), and `init.svc.*` names (`post-mount.sh`, `service.sh`). Do **not** load `rkpvb2.ko` built for another kernel; either re-extract offsets/kCFI hashes from your `/sys/kernel/btf/vmlinux` or skip `rkpvb2` altogether.
+- **Logs**: `/data/adb/gunyah_vtee/boot.log`, `/data/adb/gunyah_vtee/vm.log`, `logcat -d -s vtee_hal_shim`.
+- **Health check**: `/data/adb/modules/gunyah_vtee/bin/vtee_client ping 10 5000`.
+- **Recovery**: Disable or remove the module in KernelSU Manager and reboot. Stock `/vendor` files are not modified on disk.
