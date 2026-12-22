@@ -164,6 +164,8 @@ cmd_status() {
   _rtt=$(kv_from "$_ping" rtt)
   _ecca=$(kv_from "$_ping" ec_ca)
   _eccerts=$(kv_from "$_ping" ec_certs)
+  _sbecca=$(kv_from "$_ping" sb_ec_ca)
+  _sbeccerts=$(kv_from "$_ping" sb_ec_certs)
   _al=$(kv_from "$_ping" allowlist)
   _pl=$(kv_from "$_ping" patchlist)
   _rkppatch=$(kv_from "$_ping" rkp_patch)
@@ -183,6 +185,12 @@ cmd_status() {
 
   _kb='{"ok":false}'
   [ -s "$TS/keybox.xml" ] && _kb=$("$KBINFO" "$TS/keybox.xml" 2>/dev/null || echo '{"ok":false}')
+  _sb_kb='{"ok":false}'
+  if [ -s "$TS/strongbox_keybox.xml" ]; then
+    _sb_kb=$("$KBINFO" "$TS/strongbox_keybox.xml" 2>/dev/null || echo '{"ok":false}')
+  elif [ -s "$STATE/strongbox_keybox.xml" ]; then
+    _sb_kb=$("$KBINFO" "$STATE/strongbox_keybox.xml" 2>/dev/null || echo '{"ok":false}')
+  fi
 
   _r2_loaded="false"
   _r2_d2i=0; _r2_ecdsa=0; _r2_dbg=0; _r2_uids=""
@@ -235,10 +243,10 @@ cmd_status() {
     [ -n "$_dpid" ] && kill -0 "$_dpid" 2>/dev/null && _ar_alive="true"
   fi
 
-  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"rkpvb2":{"loaded":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s"}}\n' \
+  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"rkpvb2":{"loaded":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s"}}\n' \
     "$_today" "$(jstr "$_fp")" \
-    "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "${_rkpp:-0}" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
-    "$_kb" \
+    "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_sbecca:-0}" "${_sbeccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "${_rkpp:-0}" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
+    "$_kb" "$_sb_kb" \
     "$_r2_loaded" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
     "$_f_rkpp" "$_f_hsb" "$_sp_line" \
     "$_ar_en" "${AR_DAYS:-2}" "$_ar_alive" "${AR_LAST_CHECK:-0}" "${AR_LAST_OK:-0}" "$(jstr "$AR_LAST_RES")" "$(jstr "$AR_LAST_MSG")"
@@ -457,7 +465,18 @@ cmd_auto_renew_log() {
 }
 
 cmd_crl_check() {
-  _info=$("$KBINFO" "$TS/keybox.xml" 2>/dev/null)
+  _target="$TS/keybox.xml"
+  if [ "$1" = "strongbox" ]; then
+    if [ -s "$TS/strongbox_keybox.xml" ]; then
+      _target="$TS/strongbox_keybox.xml"
+    elif [ -s "$STATE/strongbox_keybox.xml" ]; then
+      _target="$STATE/strongbox_keybox.xml"
+    else
+      echo '{"ok":false,"error":"no strongbox keybox"}'
+      return 1
+    fi
+  fi
+  _info=$("$KBINFO" "$_target" 2>/dev/null)
   _serial=$(printf '%s' "$_info" | sed -n 's/.*"serial":"\([^"]*\)".*/\1/p')
   [ -n "$_serial" ] || { echo '{"ok":false,"error":"no serial"}'; return 1; }
   _tmp="$STATE/.crl_tmp.json"
@@ -480,9 +499,14 @@ cmd_list_keyboxes() {
   _first=1
   for _f in \
     "$TS/keybox.xml" \
+    "$TS/strongbox_keybox.xml" \
     "$TS"/keybox.xml.bak.* \
+    "$TS"/strongbox_keybox.xml.bak.* \
     /storage/emulated/0/Download/*keybox*.xml \
     /storage/emulated/0/Download/*Keybox*.xml \
+    /storage/emulated/0/Download/*Strongbox*.xml \
+    /storage/emulated/0/Download/*strongbox*.xml \
+    /storage/emulated/0/Download/Turrit/*.xml \
     "/storage/emulated/0/Android/data/org.telegram.group/files/Telegram/Telegram Files/"*.xml; do
     [ -f "$_f" ] || continue
     _j=$("$KBINFO" "$_f" 2>/dev/null || true)
@@ -490,10 +514,12 @@ cmd_list_keyboxes() {
     [ "$_first" = "0" ] && printf ','
     _first=0
     _act="false"
+    _sb_act="false"
     [ "$_f" = "$TS/keybox.xml" ] && _act="true"
+    [ "$_f" = "$TS/strongbox_keybox.xml" ] && _sb_act="true"
     _bn="${_f##*/}"
-    printf '{"path":"%s","name":"%s","active":%s,"info":%s}' \
-      "$_f" "$_bn" "$_act" "$_j"
+    printf '{"path":"%s","name":"%s","active":%s,"sb_active":%s,"info":%s}' \
+      "$(jstr "$_f")" "$(jstr "$_bn")" "$_act" "$_sb_act" "$_j"
   done
   printf ']\n'
 }
@@ -513,6 +539,36 @@ cmd_use_keybox() {
     cp -f "$_src" "$TS/keybox.xml"
     chmod 0600 "$TS/keybox.xml"
   fi
+  do_reprovision
+}
+
+cmd_use_sb_keybox() {
+  _src="$1"
+  [ -f "$_src" ] || { echo "ERR: file not found: $_src"; return 1; }
+  _j=$("$KBINFO" "$_src" 2>/dev/null || true)
+  printf '%s' "$_j" | grep -q '"ok":true' || { echo "ERR: invalid keybox xml"; return 1; }
+  if [ -f "$TS/strongbox_keybox.xml" ] && [ "$_src" != "$TS/strongbox_keybox.xml" ]; then
+    _bak="$TS/strongbox_keybox.xml.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -f "$TS/strongbox_keybox.xml" "$_bak"
+    chmod 0600 "$_bak"
+    echo "Backed up to $_bak"
+  fi
+  if [ "$_src" != "$TS/strongbox_keybox.xml" ]; then
+    cp -f "$_src" "$TS/strongbox_keybox.xml"
+    chmod 0600 "$TS/strongbox_keybox.xml"
+  fi
+  do_reprovision
+}
+
+cmd_clear_sb_keybox() {
+  if [ -f "$TS/strongbox_keybox.xml" ]; then
+    _bak="$TS/strongbox_keybox.xml.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -f "$TS/strongbox_keybox.xml" "$_bak"
+    chmod 0600 "$_bak"
+    rm -f "$TS/strongbox_keybox.xml"
+    echo "Backed up and cleared $TS/strongbox_keybox.xml"
+  fi
+  rm -f "$STATE/strongbox_keybox.xml"
   do_reprovision
 }
 
@@ -686,9 +742,11 @@ case "$1" in
   set-auto-renew)       cmd_set_auto_renew "$2" "$3" ;;
   auto-renew-check)     cmd_auto_renew_check "${2:-auto}" ;;
   auto-renew-log)       cmd_auto_renew_log ;;
-  crl-check)            cmd_crl_check ;;
+  crl-check)            cmd_crl_check "$2" ;;
   list-keyboxes)        cmd_list_keyboxes ;;
   use-keybox)           cmd_use_keybox "$2" ;;
+  use-sb-keybox)        cmd_use_sb_keybox "$2" ;;
+  clear-sb-keybox)      cmd_clear_sb_keybox ;;
   set-patch)            cmd_set_patch "$2" ;;
   list-apps)            cmd_list_apps ;;
   set-allowlist)        cmd_set_allowlist "$2" ;;

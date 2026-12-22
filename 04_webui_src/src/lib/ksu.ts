@@ -3,6 +3,8 @@ export interface VmInfo {
   rtt?: string;
   ec_ca?: number;
   ec_certs?: number;
+  sb_ec_ca?: number;
+  sb_ec_certs?: number;
   allowlist?: number;
   patchlist?: number;
   rkp_patch?: number;
@@ -64,6 +66,7 @@ export interface VteeStatus {
   fingerprint?: string;
   vm: VmInfo;
   keybox: KeyboxMeta;
+  sb_keybox?: KeyboxMeta;
   rkpvb2: CompatInfo;
   flags: VteeFlags;
   auto_renew?: AutoRenewInfo;
@@ -73,6 +76,7 @@ export interface KeyboxItem {
   name: string;
   path: string;
   active: boolean;
+  sb_active?: boolean;
   info?: KeyboxMeta;
 }
 

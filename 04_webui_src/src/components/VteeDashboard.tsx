@@ -221,6 +221,14 @@ export default function VteeDashboard() {
     busy: boolean;
   }>({ text: "未核验", tone: "neutral", busy: false });
 
+  const [sbCrlState, setSbCrlState] = useState<{
+    text: string;
+    tone: "neutral" | "ok" | "warn" | "err";
+    busy: boolean;
+  }>({ text: "未核验", tone: "neutral", busy: false });
+  const [sbSwitching, setSbSwitching] = useState<string | null>(null);
+  const [sbClearing, setSbClearing] = useState(false);
+
   const [certModalOpen, setCertModalOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -455,6 +463,23 @@ export default function VteeDashboard() {
     }
   }, []);
 
+  const handleCheckSbCrl = useCallback(async () => {
+    setSbCrlState({ text: "核验中…", tone: "neutral", busy: true });
+    try {
+      const r = await ctl(["crl-check", "strongbox"]);
+      const j = JSON.parse(r.stdout) as CrlResult;
+      if (!j.ok) {
+        setSbCrlState({ text: "核验失败", tone: "warn", busy: false });
+      } else if (j.revoked) {
+        setSbCrlState({ text: "已吊销", tone: "err", busy: false });
+      } else {
+        setSbCrlState({ text: "未吊销", tone: "ok", busy: false });
+      }
+    } catch {
+      setSbCrlState({ text: "网络异常", tone: "warn", busy: false });
+    }
+  }, []);
+
   const handleCopySerial = useCallback(async () => {
     if (!kb?.serial) return;
     const ok = await copyPlain(kb.serial);
@@ -559,7 +584,7 @@ export default function VteeDashboard() {
       try {
         const r = await ctl(["use-keybox", item.path]);
         if (r.errno === 0) {
-          showToast(`已切换至 ${item.name}`);
+          showToast(`TEE 已切换至 ${item.name}`);
           setCrlState({ text: "未核验", tone: "neutral", busy: false });
           await fetchStatus(true);
           await loadKeyboxes(true);
@@ -572,6 +597,43 @@ export default function VteeDashboard() {
     },
     [fetchStatus, loadKeyboxes, showToast]
   );
+
+  const handleUseSbKeybox = useCallback(
+    async (item: KeyboxItem) => {
+      setSbSwitching(item.path);
+      try {
+        const r = await ctl(["use-sb-keybox", item.path]);
+        if (r.errno === 0) {
+          showToast(`StrongBox 已切换至 ${item.name}`);
+          setSbCrlState({ text: "未核验", tone: "neutral", busy: false });
+          await fetchStatus(true);
+          await loadKeyboxes(true);
+        } else {
+          showToast(`切换失败：${r.stderr || r.stdout}`);
+        }
+      } finally {
+        setSbSwitching(null);
+      }
+    },
+    [fetchStatus, loadKeyboxes, showToast]
+  );
+
+  const handleClearSbKeybox = useCallback(async () => {
+    setSbClearing(true);
+    try {
+      const r = await ctl(["clear-sb-keybox"]);
+      if (r.errno === 0) {
+        showToast("已清空 StrongBox 槽位");
+        setSbCrlState({ text: "未核验", tone: "neutral", busy: false });
+        await fetchStatus(true);
+        await loadKeyboxes(true);
+      } else {
+        showToast(`清空失败：${r.stderr || r.stdout}`);
+      }
+    } finally {
+      setSbClearing(false);
+    }
+  }, [fetchStatus, loadKeyboxes, showToast]);
 
   const handleToggleApp = useCallback(
     (pkg: string) => {
@@ -2067,9 +2129,152 @@ export default function VteeDashboard() {
                 </div>
               </section>
 
+              {(() => {
+                const sbKb = status?.sb_keybox;
+                const sbOk = Boolean(sbKb?.ok);
+                const sbExpDt = parseAsn(sbKb?.not_after);
+                const sbDays = sbExpDt
+                  ? Math.max(0, Math.ceil((sbExpDt.getTime() - Date.now()) / 86400000))
+                  : null;
+                const sbToneStyle =
+                  sbCrlState.tone === "ok"
+                    ? { backgroundColor: "var(--up-soft)", color: "var(--up-color)" }
+                    : sbCrlState.tone === "err"
+                    ? { backgroundColor: "var(--down-soft)", color: "var(--down-color)" }
+                    : sbCrlState.tone === "warn"
+                    ? { backgroundColor: "var(--warn-soft)", color: "var(--warn-color)" }
+                    : { backgroundColor: "var(--bg-chip)", color: "var(--ink-muted)" };
+                return (
+                  <section
+                    className="sekai-surface overflow-hidden animate-slide-up"
+                    style={{ ["--delay" as string]: "90ms" }}
+                  >
+                    <div
+                      className="px-4 py-2.5 border-b flex items-center justify-between gap-2"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-1 h-3.5 rounded-full shrink-0"
+                          style={{ backgroundColor: "var(--secondary)" }}
+                        />
+                        <h2 className="text-[13px] font-semibold">StrongBox 独立凭据</h2>
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                          style={
+                            sbOk && vm?.sb_ec_ca
+                              ? { backgroundColor: "var(--up-soft)", color: "var(--up-color)" }
+                              : { backgroundColor: "var(--bg-chip)", color: "var(--ink-muted)" }
+                          }
+                        >
+                          {sbOk && vm?.sb_ec_ca ? "已加载" : "未配置"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {sbOk && (
+                          <>
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                              style={sbToneStyle}
+                            >
+                              {sbCrlState.text}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={sbCrlState.busy}
+                              onClick={handleCheckSbCrl}
+                              className="px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              style={{
+                                backgroundColor: "var(--bg-panel)",
+                                borderColor: "var(--border-main)",
+                                color: "var(--ink-secondary)",
+                              }}
+                            >
+                              {sbCrlState.busy ? "核验中…" : "核验吊销"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sbClearing}
+                              onClick={handleClearSbKeybox}
+                              className="px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              style={{
+                                backgroundColor: "var(--bg-panel)",
+                                borderColor: "var(--border-main)",
+                                color: "var(--down-color)",
+                              }}
+                            >
+                              {sbClearing ? "清空中…" : "清空"}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="px-4 py-2.5 text-xs">
+                      {sbOk ? (
+                        <div className="space-y-1">
+                          <div
+                            className="flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                            style={{ color: "var(--ink-primary)" }}
+                          >
+                            <span className="font-semibold">
+                              {sbKb?.rkp ? sbKb.mfr || "在线" : "出厂凭据"}
+                            </span>
+                            <span style={{ color: "var(--ink-muted)" }}>·</span>
+                            <span>{batchText(sbKb)}</span>
+                            <span style={{ color: "var(--ink-muted)" }}>·</span>
+                            <span>{vbText(sbKb?.vb_state)}</span>
+                            {sbDays !== null && (
+                              <>
+                                <span style={{ color: "var(--ink-muted)" }}>·</span>
+                                <span
+                                  className="font-tech font-semibold"
+                                  style={{
+                                    color:
+                                      sbDays <= 2
+                                        ? "var(--down-color)"
+                                        : sbDays <= 5
+                                        ? "var(--warn-color)"
+                                        : "var(--up-color)",
+                                  }}
+                                >
+                                  剩 {sbDays} 天
+                                </span>
+                                <span style={{ color: "var(--ink-muted)" }}>
+                                  （至 {fmtDate(sbExpDt)}）
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <div
+                            className="font-code text-[11px] break-all"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            {sbKb?.serial || "—"}
+                            {sbKb?.build_date ? ` · 编译 ${fmtBuildDate(sbKb.build_date)}` : ""}
+                          </div>
+                          {flags?.hide_strongbox && (
+                            <div
+                              className="text-[11px] pt-0.5"
+                              style={{ color: "var(--warn-color)" }}
+                            >
+                              当前已开启隐藏 StrongBox，停用并重启后应用层可见
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div style={{ color: "var(--ink-muted)" }}>
+                          未加载独立 StrongBox 凭据；可从下方本地文件点「设为 SB」一键指定。
+                        </div>
+                      )}
+                    </div>
+                  </section>
+                );
+              })()}
+
               <section
                 className="sekai-surface overflow-hidden animate-slide-up"
-                style={{ ["--delay" as string]: "120ms" }}
+                style={{ ["--delay" as string]: "140ms" }}
               >
                 <div
                   className="px-4 py-2.5 border-b flex items-center justify-between gap-2"
@@ -2114,16 +2319,26 @@ export default function VteeDashboard() {
                     keyboxes.map((item) => {
                       const info = item.info;
                       const exp = fmtDate(parseAsn(info?.not_after));
+                      const isTee = Boolean(item.active);
+                      const isSb = Boolean(item.sb_active);
+                      const rowBg = isTee
+                        ? "var(--up-soft)"
+                        : isSb
+                        ? "rgba(106, 155, 204, 0.12)"
+                        : undefined;
+                      const rowBorder = isTee
+                        ? "3px solid var(--up-color)"
+                        : isSb
+                        ? "3px solid var(--secondary)"
+                        : undefined;
                       return (
                         <div
                           key={item.path}
                           className="px-4 py-2.5 border-b last:border-b-0 flex items-start justify-between gap-2.5 row-hover"
                           style={{
                             borderColor: "var(--border-subtle)",
-                            backgroundColor: item.active ? "var(--up-soft)" : undefined,
-                            borderLeft: item.active
-                              ? "3px solid var(--up-color)"
-                              : undefined,
+                            backgroundColor: rowBg,
+                            borderLeft: rowBorder,
                           }}
                         >
                           <div className="min-w-0 flex-1">
@@ -2131,7 +2346,7 @@ export default function VteeDashboard() {
                               <span className="font-code text-xs font-semibold break-all">
                                 {item.name}
                               </span>
-                              {item.active && (
+                              {isTee && (
                                 <span
                                   className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                                   style={{
@@ -2139,7 +2354,18 @@ export default function VteeDashboard() {
                                     color: "var(--up-color)",
                                   }}
                                 >
-                                  使用中
+                                  TEE 使用中
+                                </span>
+                              )}
+                              {isSb && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                                  style={{
+                                    backgroundColor: "var(--bg-panel)",
+                                    color: "var(--secondary)",
+                                  }}
+                                >
+                                  SB 使用中
                                 </span>
                               )}
                             </div>
@@ -2160,20 +2386,37 @@ export default function VteeDashboard() {
                               {item.path}
                             </div>
                           </div>
-                          {!item.active && (
-                            <button
-                              type="button"
-                              disabled={kbSwitching === item.path}
-                              onClick={() => handleUseKeybox(item)}
-                              className="px-2.5 py-1 rounded-md text-xs font-medium shrink-0 cursor-pointer disabled:opacity-50"
-                              style={{
-                                backgroundColor: "var(--accent)",
-                                color: "var(--accent-contrast)",
-                              }}
-                            >
-                              {kbSwitching === item.path ? "切换中…" : "启用"}
-                            </button>
-                          )}
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!isTee && (
+                              <button
+                                type="button"
+                                disabled={kbSwitching === item.path}
+                                onClick={() => handleUseKeybox(item)}
+                                className="px-2 py-1 rounded-md text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                                style={{
+                                  backgroundColor: "var(--accent)",
+                                  color: "var(--accent-contrast)",
+                                }}
+                              >
+                                {kbSwitching === item.path ? "…" : "设为 TEE"}
+                              </button>
+                            )}
+                            {!isSb && (
+                              <button
+                                type="button"
+                                disabled={sbSwitching === item.path}
+                                onClick={() => handleUseSbKeybox(item)}
+                                className="px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                                style={{
+                                  backgroundColor: "var(--bg-panel)",
+                                  borderColor: "var(--border-main)",
+                                  color: "var(--secondary)",
+                                }}
+                              >
+                                {sbSwitching === item.path ? "…" : "设为 SB"}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })
