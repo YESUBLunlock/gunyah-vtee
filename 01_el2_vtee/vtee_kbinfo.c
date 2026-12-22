@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #include <ctype.h>
 
@@ -119,7 +120,7 @@ int main(int argc, char **argv) {
 	}
 
 	char serial[128] = "", nb[32] = "", na[32] = "";
-	char mfr[64] = "", approval[32] = "", vb_state[32] = "";
+	char mfr[64] = "", approval[32] = "", vb_state[32] = "", level[16] = "";
 	uint64_t certs_issued = 0, build_date = 0;
 	int has_oid30 = 0;
 
@@ -148,6 +149,29 @@ int main(int argc, char **argv) {
 				memcpy(nb, first_der + v1o, (size_t)v1l); nb[v1l] = 0;
 				if (tlv(first_der, nx, v1n, &tag, &v2o, &v2l, &v2n) == 0 && v2l < 30) {
 					memcpy(na, first_der + v2o, (size_t)v2l); na[v2l] = 0;
+				}
+			}
+			off = nx;
+		}
+		/* subject: detect batch security level via O (2.5.4.10) or title (2.5.4.12) */
+		if (tlv(first_der, tnxt, off, &tag, &vo, &vl, &nx) == 0 && tag == 0x30) {
+			static const uint8_t oid_o[5] = {0x06, 0x03, 0x55, 0x04, 0x0a};
+			static const uint8_t oid_t[5] = {0x06, 0x03, 0x55, 0x04, 0x0c};
+			for (int i = vo; i + 7 <= nx; i++) {
+				if (memcmp(first_der + i, oid_o, 5) == 0 || memcmp(first_der + i, oid_t, 5) == 0) {
+					int so, sl, sn;
+					uint8_t stag;
+					if (tlv(first_der, nx, i + 5, &stag, &so, &sl, &sn) == 0 &&
+					    (stag == 0x0c || stag == 0x13 || stag == 0x16)) {
+						const char *sv = (const char *)(first_der + so);
+						if (sl == 3 && strncasecmp(sv, "TEE", 3) == 0) {
+							strcpy(level, "TEE");
+							break;
+						} else if (sl == 9 && strncasecmp(sv, "StrongBox", 9) == 0) {
+							strcpy(level, "StrongBox");
+							break;
+						}
+					}
 				}
 			}
 		}
@@ -216,6 +240,7 @@ int main(int argc, char **argv) {
 	printf(",\"approval\":"); json_str(approval);
 	printf(",\"build_date\":%llu,\"vb_state\":", (unsigned long long)build_date);
 	json_str(vb_state);
+	printf(",\"level\":"); json_str(level);
 	printf("}\n");
 	return 0;
 }

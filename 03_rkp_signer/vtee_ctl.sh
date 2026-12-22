@@ -42,10 +42,12 @@ ar_log() {
 ar_read_conf() {
   AR_ENABLED=0
   AR_DAYS=2
+  AR_SB_GUARD=1
   if [ -r "$AR_CONF" ]; then
     while IFS='=' read -r _k _v; do
       case "$_k" in
         enabled) [ "$_v" = "1" ] && AR_ENABLED=1 || AR_ENABLED=0 ;;
+        sb_guard) [ "$_v" = "0" ] && AR_SB_GUARD=0 || AR_SB_GUARD=1 ;;
         days)
           case "$_v" in
             ''|*[!0-9]*) ;;
@@ -62,25 +64,39 @@ ar_read_state() {
   AR_LAST_OK=0
   AR_LAST_RES=""
   AR_LAST_MSG=""
+  SB_LAST_CHECK=0
+  SB_LAST_RES=""
+  SB_LAST_MSG=""
   if [ -r "$AR_STATE" ]; then
     while IFS='=' read -r _k _v; do
       case "$_k" in
-        last_check)   AR_LAST_CHECK="${_v:-0}" ;;
-        last_attempt) AR_LAST_ATTEMPT="${_v:-0}" ;;
-        last_ok)      AR_LAST_OK="${_v:-0}" ;;
-        last_result)  AR_LAST_RES="$_v" ;;
-        last_msg)     AR_LAST_MSG="$_v" ;;
+        last_check)     AR_LAST_CHECK="${_v:-0}" ;;
+        last_attempt)   AR_LAST_ATTEMPT="${_v:-0}" ;;
+        last_ok)        AR_LAST_OK="${_v:-0}" ;;
+        last_result)    AR_LAST_RES="$_v" ;;
+        last_msg)       AR_LAST_MSG="$_v" ;;
+        sb_last_check)  SB_LAST_CHECK="${_v:-0}" ;;
+        sb_last_result) SB_LAST_RES="$_v" ;;
+        sb_last_msg)    SB_LAST_MSG="$_v" ;;
       esac
     done < "$AR_STATE"
   fi
 }
 
 ar_write_state() {
-  printf 'last_check=%s\nlast_attempt=%s\nlast_ok=%s\nlast_result=%s\nlast_msg=%s\n' \
+  printf 'last_check=%s\nlast_attempt=%s\nlast_ok=%s\nlast_result=%s\nlast_msg=%s\nsb_last_check=%s\nsb_last_result=%s\nsb_last_msg=%s\n' \
     "${AR_LAST_CHECK:-0}" "${AR_LAST_ATTEMPT:-0}" "${AR_LAST_OK:-0}" \
-    "${AR_LAST_RES:-}" "${AR_LAST_MSG:-}" > "$AR_STATE.tmp"
+    "${AR_LAST_RES:-}" "${AR_LAST_MSG:-}" \
+    "${SB_LAST_CHECK:-0}" "${SB_LAST_RES:-}" "${SB_LAST_MSG:-}" > "$AR_STATE.tmp"
   mv -f "$AR_STATE.tmp" "$AR_STATE"
   chmod 0600 "$AR_STATE" 2>/dev/null || true
+}
+
+ar_daemon_alive() {
+  [ -r "$AR_PID" ] || return 1
+  read -r _dp < "$AR_PID" 2>/dev/null || return 1
+  [ -n "$_dp" ] && [ -r "/proc/$_dp/cmdline" ] || return 1
+  tr '\0' ' ' < "/proc/$_dp/cmdline" 2>/dev/null | grep -q "vtee_autorenew_daemon"
 }
 
 asn_to_epoch() {
@@ -125,10 +141,12 @@ do_reprovision() {
 
   set -- --os-version "$_osver" --cid "$CID" --port "$PORT"
   [ -s "$TS/keybox.xml" ] && set -- "$@" --keybox "$TS/keybox.xml"
-  if [ -s "$TS/strongbox_keybox.xml" ]; then
-    set -- "$@" --strongbox-keybox "$TS/strongbox_keybox.xml"
-  elif [ -s "$STATE/strongbox_keybox.xml" ]; then
-    set -- "$@" --strongbox-keybox "$STATE/strongbox_keybox.xml"
+  if [ ! -f "$STATE/hide_strongbox" ]; then
+    if [ -s "$TS/strongbox_keybox.xml" ]; then
+      set -- "$@" --strongbox-keybox "$TS/strongbox_keybox.xml"
+    elif [ -s "$STATE/strongbox_keybox.xml" ]; then
+      set -- "$@" --strongbox-keybox "$STATE/strongbox_keybox.xml"
+    fi
   fi
   [ -s "$STATE/allowlist.txt" ] && set -- "$@" --allowlist "$STATE/allowlist.txt"
   if rkpvb2_is_1slot && [ -s "$STATE/rkpvb2_apps" ]; then
@@ -239,19 +257,17 @@ cmd_status() {
   ar_read_conf
   ar_read_state
   _ar_en="false"; [ "$AR_ENABLED" = "1" ] && _ar_en="true"
-  _ar_alive="false"
-  if [ -r "$AR_PID" ]; then
-    read -r _dpid < "$AR_PID" 2>/dev/null || _dpid=""
-    [ -n "$_dpid" ] && kill -0 "$_dpid" 2>/dev/null && _ar_alive="true"
-  fi
+  _sb_gd="true"; [ "$AR_SB_GUARD" = "0" ] && _sb_gd="false"
+  _ar_alive="false"; ar_daemon_alive && _ar_alive="true"
 
-  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s"}}\n' \
+  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s","sb_guard":%s,"sb_last_check":%s,"sb_last_result":"%s","sb_last_msg":"%s"}}\n' \
     "$_today" "$(jstr "$_fp")" \
     "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_sbecca:-0}" "${_sbeccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "${_rkpp:-0}" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
     "$_kb" "$_sb_kb" \
     "$_r2_loaded" "$_r2_avail" "$_r2_helper" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
     "$_f_rkpp" "$_f_hsb" "$_sp_line" \
-    "$_ar_en" "${AR_DAYS:-2}" "$_ar_alive" "${AR_LAST_CHECK:-0}" "${AR_LAST_OK:-0}" "$(jstr "$AR_LAST_RES")" "$(jstr "$AR_LAST_MSG")"
+    "$_ar_en" "${AR_DAYS:-2}" "$_ar_alive" "${AR_LAST_CHECK:-0}" "${AR_LAST_OK:-0}" "$(jstr "$AR_LAST_RES")" "$(jstr "$AR_LAST_MSG")" \
+    "$_sb_gd" "${SB_LAST_CHECK:-0}" "$(jstr "$SB_LAST_RES")" "$(jstr "$SB_LAST_MSG")"
 }
 
 cmd_set_rkp_pass() {
@@ -263,11 +279,66 @@ cmd_set_rkp_pass() {
   do_reprovision
 }
 
-cmd_set_hide_sb() {
-  if [ "$1" = "1" ]; then
+sync_hide_sb_files() {
+  _hide="$1"
+  if [ "$_hide" = "1" ]; then
     touch "$STATE/hide_strongbox"
+    # 1. PackageManager: strip strongbox_keystore feature from /odm or /vendor permissions XML
+    for _pf in /odm/etc/permissions/*.xml /vendor/etc/permissions/*.xml; do
+      [ -r "$_pf" ] || continue
+      grep -q 'android.hardware.strongbox_keystore' "$_pf" 2>/dev/null || continue
+      _bn="${_pf##*/}"
+      case "$_pf" in
+        /odm/*) _dst_dir="$MOD/odm/etc/permissions" ;;
+        *)
+          if [ -d "$MOD/vendor" ]; then _dst_dir="$MOD/vendor/etc/permissions"
+          else _dst_dir="$MOD/system/vendor/etc/permissions"; fi ;;
+      esac
+      mkdir -p "$_dst_dir"
+      grep -v 'android.hardware.strongbox_keystore' "$_pf" > "$_dst_dir/$_bn"
+      chmod 0644 "$_dst_dir/$_bn" 2>/dev/null || true
+      command -v chcon >/dev/null 2>&1 && chcon u:object_r:vendor_configs_file:s0 "$_dst_dir/$_bn" 2>/dev/null || true
+    done
+    # 2. VINTF: blank StrongBox-only KeyMint manifest (leave default & sharedsecret intact)
+    for _vf in /odm/etc/vintf/manifest/*.xml /vendor/etc/vintf/manifest/*.xml; do
+      [ -r "$_vf" ] || continue
+      grep -q 'keymint' "$_vf" 2>/dev/null || continue
+      grep -qi 'strongbox' "$_vf" 2>/dev/null || continue
+      grep -qE 'IKeyMintDevice/default|<instance>default</instance>' "$_vf" 2>/dev/null && continue
+      _bn="${_vf##*/}"
+      case "$_vf" in
+        /odm/*) _dst_dir="$MOD/odm/etc/vintf/manifest" ;;
+        *)
+          if [ -d "$MOD/vendor" ]; then _dst_dir="$MOD/vendor/etc/vintf/manifest"
+          else _dst_dir="$MOD/system/vendor/etc/vintf/manifest"; fi ;;
+      esac
+      mkdir -p "$_dst_dir"
+      printf '<?xml version="1.0" encoding="utf-8"?>\n<manifest version="1.0" type="device">\n</manifest>\n' > "$_dst_dir/$_bn"
+      chmod 0644 "$_dst_dir/$_bn" 2>/dev/null || true
+      command -v chcon >/dev/null 2>&1 && chcon u:object_r:vendor_configs_file:s0 "$_dst_dir/$_bn" 2>/dev/null || true
+    done
+    # 3. ServiceManager: stage addService-suppressing StrongBox HAL binary when available
+    if [ -f "$MOD/bin/strongbox-nxp.patched" ] && [ -f /odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp ]; then
+      mkdir -p "$MOD/odm/bin/hw"
+      cp -f "$MOD/bin/strongbox-nxp.patched" "$MOD/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp"
+      chown 0:2000 "$MOD/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp" 2>/dev/null || true
+      chmod 0755 "$MOD/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp" 2>/dev/null || true
+      command -v chcon >/dev/null 2>&1 && chcon u:object_r:vendor_hal_keymint_strongbox_exec:s0 "$MOD/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp" 2>/dev/null || true
+    fi
   else
     rm -f "$STATE/hide_strongbox"
+    rm -rf "$MOD/odm/etc/permissions" "$MOD/odm/etc/vintf" "$MOD/odm/bin" \
+           "$MOD/vendor/etc/permissions" "$MOD/vendor/etc/vintf" \
+           "$MOD/system/vendor/etc/permissions" "$MOD/system/vendor/etc/vintf" 2>/dev/null || true
+    rmdir "$MOD/odm/etc" "$MOD/odm" "$MOD/vendor/etc" "$MOD/system/vendor/etc" 2>/dev/null || true
+  fi
+}
+
+cmd_set_hide_sb() {
+  if [ "$1" = "1" ]; then
+    sync_hide_sb_files 1
+  else
+    sync_hide_sb_files 0
   fi
   do_reprovision
 }
@@ -314,19 +385,30 @@ cmd_rkp_sign() {
 }
 
 ar_stop_daemon() {
-  if [ -r "$AR_PID" ]; then
+  if ar_daemon_alive; then
     read -r _p < "$AR_PID" 2>/dev/null || _p=""
     [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
-    rm -f "$AR_PID"
   fi
+  rm -f "$AR_PID"
 }
 
 ar_start_daemon() {
-  if [ -r "$AR_PID" ]; then
-    read -r _p < "$AR_PID" 2>/dev/null || _p=""
-    [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && return 0
-  fi
+  ar_daemon_alive && return 0
+  rm -f "$AR_PID"
   [ -x "$AR_DAEMON" ] && "$AR_DAEMON" live </dev/null >/dev/null 2>&1 &
+}
+
+ar_sync_daemon() {
+  ar_read_conf
+  _has_sb=0
+  if [ -s "$TS/strongbox_keybox.xml" ] || [ -s "$STATE/strongbox_keybox.xml" ]; then
+    _has_sb=1
+  fi
+  if [ "$AR_ENABLED" = "1" ] || { [ "$AR_SB_GUARD" = "1" ] && [ "$_has_sb" = "1" ]; }; then
+    ar_start_daemon
+  else
+    ar_stop_daemon
+  fi
 }
 
 cmd_set_auto_renew() {
@@ -340,21 +422,192 @@ cmd_set_auto_renew() {
       [ "$_days" -lt 1 ] && _days=1
       [ "$_days" -gt 7 ] && _days=7 ;;
   esac
-  printf 'enabled=%s\ndays=%s\n' "$_en" "$_days" > "$AR_CONF"
+  printf 'enabled=%s\ndays=%s\nsb_guard=%s\n' "$_en" "$_days" "${AR_SB_GUARD:-1}" > "$AR_CONF"
   chmod 0600 "$AR_CONF"
-  if [ "$_en" = "1" ]; then
-    ar_start_daemon
-    ar_log "CONFIG enabled=1 days=$_days"
-  else
-    ar_stop_daemon
-    ar_log "CONFIG enabled=0 days=$_days"
+  ar_sync_daemon
+  ar_log "CONFIG enabled=$_en days=$_days sb_guard=${AR_SB_GUARD:-1}"
+  echo "AUTO_RENEW enabled=$_en days=$_days sb_guard=${AR_SB_GUARD:-1}"
+}
+
+cmd_set_sb_guard() {
+  ar_read_conf
+  _sg=1
+  [ "$1" = "0" ] && _sg=0
+  printf 'enabled=%s\ndays=%s\nsb_guard=%s\n' "${AR_ENABLED:-0}" "${AR_DAYS:-2}" "$_sg" > "$AR_CONF"
+  chmod 0600 "$AR_CONF"
+  ar_sync_daemon
+  ar_log "CONFIG sb_guard=$_sg"
+  echo "SB_GUARD sb_guard=$_sg"
+}
+
+cmd_sb_health_check() {
+  _mode="${1:-auto}"
+  ar_read_conf
+  ar_read_state
+  if [ "$_mode" = "auto" ] && [ "$AR_SB_GUARD" != "1" ]; then
+    echo "SKIP: sb_guard disabled"
+    return 0
   fi
-  echo "AUTO_RENEW enabled=$_en days=$_days"
+
+  _now=$(date +%s)
+  SB_LAST_CHECK="$_now"
+
+  _sb_file=""
+  if [ -s "$TS/strongbox_keybox.xml" ]; then
+    _sb_file="$TS/strongbox_keybox.xml"
+  elif [ -s "$STATE/strongbox_keybox.xml" ]; then
+    _sb_file="$STATE/strongbox_keybox.xml"
+  fi
+
+  if [ -z "$_sb_file" ]; then
+    if [ -f "$STATE/hide_strongbox" ]; then
+      SB_LAST_RES="hidden"
+      SB_LAST_MSG="已隐藏 StrongBox（纯 TEE 模式）"
+    else
+      SB_LAST_RES="none"
+      SB_LAST_MSG="未配置 StrongBox 凭据"
+    fi
+    ar_write_state
+    echo "SB_NONE: $SB_LAST_MSG"
+    return 0
+  fi
+
+  _sbi=$("$KBINFO" "$_sb_file" 2>/dev/null || echo '{"ok":false}')
+  _ser=$(printf '%s' "$_sbi" | sed -n 's/.*"serial":"\([^"]*\)".*/\1/p')
+  _na=$(printf '%s' "$_sbi" | sed -n 's/.*"not_after":"\([^"]*\)".*/\1/p')
+  _lvl=$(printf '%s' "$_sbi" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
+  _mfr=$(printf '%s' "$_sbi" | sed -n 's/.*"mfr":"\([^"]*\)".*/\1/p')
+  _exp_ep=$(asn_to_epoch "$_na")
+
+  _dead=0
+  _reason=""
+  case "$_sbi" in
+    *'"ok":true'*) ;;
+    *) _dead=1; _reason="凭据损坏" ;;
+  esac
+  if [ "$_dead" -eq 0 ] && [ "$_lvl" = "TEE" ]; then
+    _dead=1; _reason="级别为 O=TEE（不匹配 StrongBox）"
+  fi
+  if [ "$_dead" -eq 0 ]; then
+    if [ "${_exp_ep:-0}" -le 0 ]; then
+      _dead=1; _reason="无法解析到期时间"
+    elif [ "$_exp_ep" -le $((_now + 7200)) ]; then
+      _dead=1; _reason="已到期"
+    fi
+  fi
+
+  _crl_tmp="$STATE/.crl_sb_guard.json"
+  _crl_ok=0
+  rm -f "$_crl_tmp"
+  if /system/bin/curl -fsSL --max-time 15 "https://android.googleapis.com/attestation/status" -o "$_crl_tmp" 2>/dev/null && [ -s "$_crl_tmp" ]; then
+    _crl_ok=1
+    if [ "$_dead" -eq 0 ] && [ -n "$_ser" ] && grep -qi "\"$_ser\"" "$_crl_tmp" 2>/dev/null; then
+      _dead=1
+      _reason="已被 Google CRL 吊销"
+      touch "$STATE/sb_dead_serials"
+      grep -qix "$_ser" "$STATE/sb_dead_serials" 2>/dev/null || printf '%s\n' "$_ser" >> "$STATE/sb_dead_serials"
+    fi
+  fi
+
+  if [ "$_dead" -eq 0 ]; then
+    rm -f "$_crl_tmp"
+    _rem_d=$(( (_exp_ep - _now + 86399) / 86400 ))
+    if [ "$_crl_ok" -eq 1 ]; then
+      SB_LAST_RES="ok"
+      SB_LAST_MSG="正常 · 未吊销（${_mfr:-StrongBox}，剩 ${_rem_d} 天）"
+    else
+      SB_LAST_RES="valid_offline"
+      SB_LAST_MSG="未到期 · 离线未查 CRL（${_mfr:-StrongBox}，剩 ${_rem_d} 天）"
+    fi
+    ar_write_state
+    echo "SB_OK: $SB_LAST_MSG"
+    return 0
+  fi
+
+  # Active StrongBox keybox is dead -> scan backup StrongBox candidates for failover
+  _best_f=""
+  _best_exp=0
+  _best_ser=""
+  _best_mfr=""
+  for _cf in \
+    "$TS"/strongbox_keybox.xml.bak.* \
+    /storage/emulated/0/Download/*Strongbox*.xml \
+    /storage/emulated/0/Download/*strongbox*.xml \
+    /storage/emulated/0/Download/Turrit/*.xml; do
+    [ -f "$_cf" ] || continue
+    case "$_cf" in *.dead.*|*.expired.*) continue ;; esac
+    _cj=$("$KBINFO" "$_cf" 2>/dev/null || true)
+    case "$_cj" in *'"ok":true'*) ;; *) continue ;; esac
+    _clvl=$(printf '%s' "$_cj" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
+    [ "$_clvl" = "StrongBox" ] || continue
+    _cser=$(printf '%s' "$_cj" | sed -n 's/.*"serial":"\([^"]*\)".*/\1/p')
+    [ -n "$_cser" ] && [ "$_cser" != "$_ser" ] || continue
+    if [ -r "$STATE/sb_dead_serials" ] && grep -qix "$_cser" "$STATE/sb_dead_serials" 2>/dev/null; then
+      continue
+    fi
+    _cna=$(printf '%s' "$_cj" | sed -n 's/.*"not_after":"\([^"]*\)".*/\1/p')
+    _cexp=$(asn_to_epoch "$_cna")
+    [ "${_cexp:-0}" -gt $((_now + 7200)) ] || continue
+    if [ "$_crl_ok" -eq 1 ] && grep -qi "\"$_cser\"" "$_crl_tmp" 2>/dev/null; then
+      touch "$STATE/sb_dead_serials"
+      grep -qix "$_cser" "$STATE/sb_dead_serials" 2>/dev/null || printf '%s\n' "$_cser" >> "$STATE/sb_dead_serials"
+      continue
+    fi
+    if [ "$_cexp" -gt "$_best_exp" ]; then
+      _best_exp="$_cexp"
+      _best_f="$_cf"
+      _best_ser="$_cser"
+      _best_mfr=$(printf '%s' "$_cj" | sed -n 's/.*"mfr":"\([^"]*\)".*/\1/p')
+    fi
+  done
+  rm -f "$_crl_tmp"
+
+  if [ -n "$_best_f" ]; then
+    if [ -f "$TS/strongbox_keybox.xml" ]; then
+      _dbak="$TS/strongbox_keybox.xml.bak.dead.$(date +%Y%m%d-%H%M%S)"
+      cp -f "$TS/strongbox_keybox.xml" "$_dbak" && chmod 0600 "$_dbak"
+    fi
+    cp -f "$_best_f" "$TS/strongbox_keybox.xml"
+    chmod 0600 "$TS/strongbox_keybox.xml"
+    rm -f "$STATE/strongbox_keybox.xml"
+    sync_hide_sb_files 0
+    do_reprovision >/dev/null 2>&1 || true
+    _bd=$(( (_best_exp - _now + 86399) / 86400 ))
+    SB_LAST_RES="failover"
+    SB_LAST_MSG="原凭据${_reason}，已自动切换至 ${_best_mfr:-备用}（剩 ${_bd} 天）"
+    ar_write_state
+    ar_log "SB_FAILOVER reason=$_reason old=${_ser:-?} -> new=$_best_ser (${_best_mfr:-?})"
+    echo "SB_FAILOVER: $SB_LAST_MSG"
+    return 0
+  fi
+
+  # No surviving StrongBox candidate -> clear StrongBox slot & enable 4-way clean hide fallback
+  if [ -f "$TS/strongbox_keybox.xml" ]; then
+    _ebak="$TS/strongbox_keybox.xml.bak.expired.$(date +%Y%m%d-%H%M%S)"
+    cp -f "$TS/strongbox_keybox.xml" "$_ebak" && chmod 0600 "$_ebak"
+    rm -f "$TS/strongbox_keybox.xml"
+  fi
+  rm -f "$STATE/strongbox_keybox.xml"
+  sync_hide_sb_files 1
+  do_reprovision >/dev/null 2>&1 || true
+  SB_LAST_RES="fallback_tee"
+  SB_LAST_MSG="凭据${_reason}且无可用备份，已自动清空并启用隐藏回落纯 TEE（重启后四项完全隐藏）"
+  ar_write_state
+  ar_log "SB_FALLBACK_TEE reason=$_reason old=${_ser:-?} -> cleared & enabled 4-way hide_strongbox"
+  ar_sync_daemon
+  echo "SB_FALLBACK_TEE: $SB_LAST_MSG"
+  return 0
 }
 
 cmd_auto_renew_check() {
   _mode="${1:-auto}"
   ar_read_conf
+
+  # Always run StrongBox health / CRL / failover / fallback guard first when enabled or manual
+  if [ "$_mode" != "auto" ] || [ "$AR_SB_GUARD" = "1" ]; then
+    cmd_sb_health_check "$_mode" >/dev/null 2>&1 || true
+  fi
+
   ar_read_state
   _now=$(date +%s)
   AR_LAST_CHECK="$_now"
@@ -531,6 +784,11 @@ cmd_use_keybox() {
   [ -f "$_src" ] || { echo "ERR: file not found: $_src"; return 1; }
   _j=$("$KBINFO" "$_src" 2>/dev/null || true)
   printf '%s' "$_j" | grep -q '"ok":true' || { echo "ERR: invalid keybox xml"; return 1; }
+  _lvl=$(printf '%s' "$_j" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
+  if [ "$_lvl" = "StrongBox" ]; then
+    echo "ERR: 该凭据为 StrongBox 级别 (O=StrongBox)，请使用「设为 SB」"
+    return 1
+  fi
   if [ -f "$TS/keybox.xml" ] && [ "$_src" != "$TS/keybox.xml" ]; then
     _bak="$TS/keybox.xml.bak.$(date +%Y%m%d-%H%M%S)"
     cp -f "$TS/keybox.xml" "$_bak"
@@ -549,6 +807,11 @@ cmd_use_sb_keybox() {
   [ -f "$_src" ] || { echo "ERR: file not found: $_src"; return 1; }
   _j=$("$KBINFO" "$_src" 2>/dev/null || true)
   printf '%s' "$_j" | grep -q '"ok":true' || { echo "ERR: invalid keybox xml"; return 1; }
+  _lvl=$(printf '%s' "$_j" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
+  if [ "$_lvl" = "TEE" ]; then
+    echo "ERR: 该凭据为 TEE 级别 (O=TEE)，不能用于 StrongBox 槽位"
+    return 1
+  fi
   if [ -f "$TS/strongbox_keybox.xml" ] && [ "$_src" != "$TS/strongbox_keybox.xml" ]; then
     _bak="$TS/strongbox_keybox.xml.bak.$(date +%Y%m%d-%H%M%S)"
     cp -f "$TS/strongbox_keybox.xml" "$_bak"
@@ -559,7 +822,9 @@ cmd_use_sb_keybox() {
     cp -f "$_src" "$TS/strongbox_keybox.xml"
     chmod 0600 "$TS/strongbox_keybox.xml"
   fi
+  [ -f "$STATE/hide_strongbox" ] && sync_hide_sb_files 0
   do_reprovision
+  ar_sync_daemon
 }
 
 cmd_clear_sb_keybox() {
@@ -572,6 +837,7 @@ cmd_clear_sb_keybox() {
   fi
   rm -f "$STATE/strongbox_keybox.xml"
   do_reprovision
+  ar_sync_daemon
 }
 
 cmd_set_patch() {
@@ -829,6 +1095,8 @@ case "$1" in
   rkp-sign)             cmd_rkp_sign 0 ;;
   rkp-renew)            cmd_rkp_sign 1 ;;
   set-auto-renew)       cmd_set_auto_renew "$2" "$3" ;;
+  set-sb-guard)         cmd_set_sb_guard "$2" ;;
+  sb-health-check)      cmd_sb_health_check "${2:-manual}" ;;
   auto-renew-check)     cmd_auto_renew_check "${2:-auto}" ;;
   auto-renew-log)       cmd_auto_renew_log ;;
   crl-check)            cmd_crl_check "$2" ;;
@@ -847,6 +1115,6 @@ case "$1" in
   rkpvb2-unload)        rkpvb2_dispatch unload ;;
   rkpvb2-log)           cmd_rkpvb2_log ;;
   *)
-    echo "Usage: vtee_ctl.sh {status|reprovision|set-rkp-pass|set-hide-sb|rkp-sign|rkp-renew|set-auto-renew|auto-renew-check|auto-renew-log|crl-check|list-keyboxes|use-keybox|use-sb-keybox|clear-sb-keybox|set-patch|list-apps|set-allowlist|rkpvb2-set-apps|rkpvb2-set-debug|rkpvb2-set-window|rkpvb2-set-autoload|rkpvb2-load|rkpvb2-unload|rkpvb2-log}"
+    echo "Usage: vtee_ctl.sh {status|reprovision|set-rkp-pass|set-hide-sb|rkp-sign|rkp-renew|set-auto-renew|set-sb-guard|sb-health-check|auto-renew-check|auto-renew-log|crl-check|list-keyboxes|use-keybox|use-sb-keybox|clear-sb-keybox|set-patch|list-apps|set-allowlist|rkpvb2-set-apps|rkpvb2-set-debug|rkpvb2-set-window|rkpvb2-set-autoload|rkpvb2-load|rkpvb2-unload|rkpvb2-log}"
     exit 1 ;;
 esac

@@ -26,6 +26,7 @@ export interface KeyboxMeta {
   approval?: string;
   build_date?: number;
   vb_state?: string;
+  level?: string;
 }
 
 export interface CompatInfo {
@@ -61,6 +62,10 @@ export interface AutoRenewInfo {
   last_ok?: number;
   last_result?: string;
   last_msg?: string;
+  sb_guard?: boolean;
+  sb_last_check?: number;
+  sb_last_result?: string;
+  sb_last_msg?: string;
 }
 
 export interface VteeStatus {

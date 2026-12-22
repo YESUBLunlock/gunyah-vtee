@@ -238,6 +238,7 @@ export default function VteeDashboard() {
   const [rkpBusy, setRkpBusy] = useState(false);
   const [rkpLog, setRkpLog] = useState<string | null>(null);
   const [arChecking, setArChecking] = useState(false);
+  const [sbGuardChecking, setSbGuardChecking] = useState(false);
   const [arLogOpen, setArLogOpen] = useState(false);
   const [arLogText, setArLogText] = useState("");
 
@@ -578,6 +579,41 @@ export default function VteeDashboard() {
     const r = await ctl(["auto-renew-log"]);
     setArLogText((r.stdout || "").trim() || "暂无记录");
   }, [arLogOpen]);
+
+  const handleToggleSbGuard = useCallback(
+    async (next: boolean) => {
+      setBusyToggle((p) => ({ ...p, sbg: true }));
+      try {
+        const r = await ctl(["set-sb-guard", next ? "1" : "0"]);
+        if (r.errno !== 0) {
+          showToast(`设置失败：${r.stderr || r.stdout}`);
+        } else {
+          showToast(next ? "已开启 StrongBox 自动巡检与降级" : "已关闭 StrongBox 自动巡检");
+          await fetchStatus(true);
+        }
+      } finally {
+        setBusyToggle((p) => ({ ...p, sbg: false }));
+      }
+    },
+    [fetchStatus, showToast]
+  );
+
+  const handleRunSbHealthCheck = useCallback(async () => {
+    setSbGuardChecking(true);
+    try {
+      const r = await ctl(["sb-health-check", "manual"]);
+      await fetchStatus(true);
+      const out = (r.stdout || "").trim();
+      if (out.includes("SB_FAILOVER") || out.includes("SB_FALLBACK_TEE")) {
+        await loadKeyboxes(true);
+        setSbCrlState({ text: "未核验", tone: "neutral", busy: false });
+      }
+      const msg = out.replace(/^SB_[A-Z_]+:\s*/, "");
+      showToast(msg || "StrongBox 巡检完成");
+    } finally {
+      setSbGuardChecking(false);
+    }
+  }, [fetchStatus, loadKeyboxes, showToast]);
 
   const handleUseKeybox = useCallback(
     async (item: KeyboxItem) => {
@@ -2200,10 +2236,16 @@ export default function VteeDashboard() {
                           style={
                             sbOk && vm?.sb_ec_ca
                               ? { backgroundColor: "var(--up-soft)", color: "var(--up-color)" }
+                              : flags?.hide_strongbox
+                              ? { backgroundColor: "var(--bg-chip)", color: "var(--ink-secondary)" }
                               : { backgroundColor: "var(--bg-chip)", color: "var(--ink-muted)" }
                           }
                         >
-                          {sbOk && vm?.sb_ec_ca ? "已加载" : "未配置"}
+                          {sbOk && vm?.sb_ec_ca
+                            ? "已加载"
+                            : flags?.hide_strongbox
+                            ? "已回落纯 TEE"
+                            : "未配置"}
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -2300,9 +2342,54 @@ export default function VteeDashboard() {
                         </div>
                       ) : (
                         <div style={{ color: "var(--ink-muted)" }}>
-                          未加载独立 StrongBox 凭据；可从下方本地文件点「设为 SB」一键指定。
+                          {flags?.hide_strongbox
+                            ? "已启用 StrongBox 隐藏保护并回落纯 TEE 模式（重启后四项完全隐藏）；如导入新凭据点「设为 SB」可自动恢复。"
+                            : "未加载独立 StrongBox 凭据；可从下方本地文件点「设为 SB」一键指定。"}
                         </div>
                       )}
+                    </div>
+
+                    <div
+                      className="px-4 py-2.5 border-t flex items-center justify-between gap-3"
+                      style={{
+                        backgroundColor: "var(--bg-subtle)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium">到期与吊销自动降级</div>
+                        <div
+                          className="text-[11px] mt-0.5 break-words"
+                          style={{ color: "var(--ink-muted)" }}
+                        >
+                          {ar?.sb_last_msg
+                            ? `${ar.sb_last_msg}${
+                                ar.sb_last_check ? ` · ${fmtEpoch(ar.sb_last_check)}` : ""
+                              }`
+                            : "每 6 小时查到期与 CRL：失效自动切备份，无备份时自动隐藏回落纯 TEE"}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={sbGuardChecking}
+                          onClick={handleRunSbHealthCheck}
+                          className="px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                          style={{
+                            backgroundColor: "var(--bg-panel)",
+                            borderColor: "var(--border-main)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          {sbGuardChecking ? "巡检中…" : "立即巡检"}
+                        </button>
+                        <ToggleSwitch
+                          checked={ar?.sb_guard !== false}
+                          disabled={!!busyToggle.sbg}
+                          label="StrongBox 到期与吊销自动降级"
+                          onClick={() => handleToggleSbGuard(!(ar?.sb_guard !== false))}
+                        />
+                      </div>
                     </div>
                   </section>
                 );
@@ -2382,6 +2469,24 @@ export default function VteeDashboard() {
                               <span className="font-code text-xs font-semibold break-all">
                                 {item.name}
                               </span>
+                              {info?.level && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                                  style={
+                                    info.level === "StrongBox"
+                                      ? {
+                                          backgroundColor: "rgba(106, 155, 204, 0.14)",
+                                          color: "var(--secondary)",
+                                        }
+                                      : {
+                                          backgroundColor: "var(--bg-chip)",
+                                          color: "var(--ink-secondary)",
+                                        }
+                                  }
+                                >
+                                  {info.level}
+                                </span>
+                              )}
                               {isTee && (
                                 <span
                                   className="px-1.5 py-0.5 rounded text-[10px] font-medium"
@@ -2423,7 +2528,7 @@ export default function VteeDashboard() {
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
-                            {!isTee && (
+                            {!isTee && info?.level !== "StrongBox" && (
                               <button
                                 type="button"
                                 disabled={kbSwitching === item.path}
@@ -2437,7 +2542,7 @@ export default function VteeDashboard() {
                                 {kbSwitching === item.path ? "…" : "设为 TEE"}
                               </button>
                             )}
-                            {!isSb && (
+                            {!isSb && info?.level !== "TEE" && (
                               <button
                                 type="button"
                                 disabled={sbSwitching === item.path}
