@@ -220,6 +220,8 @@ cmd_status() {
     fi
   fi
   _r2_auto="false"; [ -f "$STATE/rkpvb2_autoload" ] && _r2_auto="true"
+  _r2_avail="false"; [ -f "$MOD/rkpvb2/rkpvb2.ko" ] && [ -x "$MOD/rkpvb2/load.sh" ] && _r2_avail="true"
+  _r2_helper="false"; rkpvb2_helper_alive && _r2_helper="true"
   _r2_res=""; [ -r "$STATE/rkpvb2_last_result" ] && read -r _r2_res < "$STATE/rkpvb2_last_result" 2>/dev/null || true
   _tainted=0; [ -r /proc/sys/kernel/tainted ] && read -r _tainted < /proc/sys/kernel/tainted 2>/dev/null || true
 
@@ -243,11 +245,11 @@ cmd_status() {
     [ -n "$_dpid" ] && kill -0 "$_dpid" 2>/dev/null && _ar_alive="true"
   fi
 
-  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"rkpvb2":{"loaded":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s"}}\n' \
+  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s"}}\n' \
     "$_today" "$(jstr "$_fp")" \
     "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_sbecca:-0}" "${_sbeccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "${_rkpp:-0}" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
     "$_kb" "$_sb_kb" \
-    "$_r2_loaded" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
+    "$_r2_loaded" "$_r2_avail" "$_r2_helper" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
     "$_f_rkpp" "$_f_hsb" "$_sp_line" \
     "$_ar_en" "${AR_DAYS:-2}" "$_ar_alive" "${AR_LAST_CHECK:-0}" "${AR_LAST_OK:-0}" "$(jstr "$AR_LAST_RES")" "$(jstr "$AR_LAST_MSG")"
 }
@@ -728,6 +730,93 @@ cmd_rkpvb2_set_autoload() {
   fi
 }
 
+rkpvb2_helper_alive() {
+  [ -r "$STATE/rkpvb2_helper.pid" ] || return 1
+  [ -p "$STATE/lkm_ipc/req.fifo" ] || return 1
+  read -r _hp < "$STATE/rkpvb2_helper.pid" 2>/dev/null || return 1
+  [ -n "$_hp" ] && [ -r "/proc/$_hp/cmdline" ] || return 1
+  tr '\0' ' ' < "/proc/$_hp/cmdline" 2>/dev/null | grep -q "rkpvb2/helper.sh" || return 1
+  _hs=$(awk '/^Seccomp:/{print $2}' "/proc/$_hp/status" 2>/dev/null)
+  [ "$_hs" = "0" ] || return 1
+  return 0
+}
+
+rkpvb2_dispatch() {
+  _op="$1"
+  _script="$MOD/rkpvb2/${_op}.sh"
+  _sec=$(awk '/^Seccomp:/{print $2}' /proc/self/status 2>/dev/null)
+
+  if [ "$_op" = "unload" ] && [ ! -x "$_script" ]; then
+    if ! grep -q "^rkpvb2 " /proc/modules 2>/dev/null && [ ! -d /sys/module/rkpvb2 ]; then
+      [ -x "$PROV" ] && "$PROV" --only-clear-patchlist >/dev/null 2>&1 || true
+      echo "ALREADY_UNLOADED"
+      return 0
+    fi
+    if [ -z "$_sec" ] || [ "$_sec" = "0" ]; then
+      [ -x "$PROV" ] && "$PROV" --only-clear-patchlist >/dev/null 2>&1 || true
+      rmmod rkpvb2 2>&1
+      _rc=$?
+      if ! grep -q "^rkpvb2 " /proc/modules 2>/dev/null && [ ! -d /sys/module/rkpvb2 ]; then
+        echo "unloaded" > "$STATE/rkpvb2_last_result"
+        echo "UNLOADED_OK"
+        return 0
+      fi
+      echo "ERROR: rmmod rkpvb2 failed (rc=$_rc)"
+      return 1
+    fi
+    echo "需要重启一次以启用后台加载助手，或用 adb root 执行"
+    return 2
+  fi
+
+  [ -x "$_script" ] || { echo "ERROR: rkpvb2 (${_op}.sh) 未安装"; return 1; }
+
+  _out=""
+  _rc=1
+  if [ -z "$_sec" ] || [ "$_sec" = "0" ]; then
+    _out=$("$_script" manual 2>&1)
+    _rc=$?
+  elif rkpvb2_helper_alive; then
+    _ipc="$STATE/lkm_ipc"
+    _id="r$$_$(date +%s)"
+    rm -f "$_ipc/out.$_id" "$_ipc/rc.$_id"
+    printf '%s|%s\n' "$_id" "$_op" > "$_ipc/req.fifo"
+    _t=0
+    while [ $_t -lt 150 ]; do
+      if [ -f "$_ipc/rc.$_id" ]; then
+        read -r _rc < "$_ipc/rc.$_id" 2>/dev/null || _rc=1
+        [ -r "$_ipc/out.$_id" ] && _out=$(cat "$_ipc/out.$_id")
+        rm -f "$_ipc/out.$_id" "$_ipc/rc.$_id"
+        break
+      fi
+      sleep 0.1
+      _t=$((_t + 1))
+    done
+    if [ $_t -ge 150 ]; then
+      rm -f "$_ipc/out.$_id" "$_ipc/rc.$_id"
+      echo "ERROR: 后台加载助手响应超时"
+      return 1
+    fi
+  else
+    echo "需要重启一次以启用后台加载助手，或用 adb root 执行"
+    return 2
+  fi
+
+  if [ -n "$_out" ]; then
+    printf '%s\n' "$_out"
+  elif [ "$_rc" -eq 0 ]; then
+    [ "$_op" = "load" ] && echo "LOADED_OK" || echo "UNLOADED_OK"
+  else
+    _err=$(grep -E "ERR:" "$STATE/rkpvb2_boot.log" 2>/dev/null | tail -n 1)
+    if [ -n "$_err" ]; then
+      printf '%s\n' "$_err"
+    else
+      _lr=$(cat "$STATE/rkpvb2_last_result" 2>/dev/null || true)
+      echo "ERROR: ${_op} failed (${_lr:-rc=$_rc})"
+    fi
+  fi
+  return "$_rc"
+}
+
 cmd_rkpvb2_log() {
   cat "$STATE/rkpvb2_boot.log" 2>/dev/null || echo "(empty)"
 }
@@ -754,9 +843,10 @@ case "$1" in
   rkpvb2-set-debug)     cmd_rkpvb2_set_debug "$2" ;;
   rkpvb2-set-window)    cmd_rkpvb2_set_window "$2" ;;
   rkpvb2-set-autoload)  cmd_rkpvb2_set_autoload "$2" ;;
-  rkpvb2-load)          "$MOD/rkpvb2/load.sh" manual ;;
+  rkpvb2-load)          rkpvb2_dispatch load ;;
+  rkpvb2-unload)        rkpvb2_dispatch unload ;;
   rkpvb2-log)           cmd_rkpvb2_log ;;
   *)
-    echo "Usage: vtee_ctl.sh {status|reprovision|set-rkp-pass|set-hide-sb|rkp-sign|rkp-renew|set-auto-renew|auto-renew-check|auto-renew-log|crl-check|list-keyboxes|use-keybox|set-patch|list-apps|set-allowlist|rkpvb2-set-apps|rkpvb2-set-debug|rkpvb2-set-window|rkpvb2-set-autoload|rkpvb2-load|rkpvb2-log}"
+    echo "Usage: vtee_ctl.sh {status|reprovision|set-rkp-pass|set-hide-sb|rkp-sign|rkp-renew|set-auto-renew|auto-renew-check|auto-renew-log|crl-check|list-keyboxes|use-keybox|use-sb-keybox|clear-sb-keybox|set-patch|list-apps|set-allowlist|rkpvb2-set-apps|rkpvb2-set-debug|rkpvb2-set-window|rkpvb2-set-autoload|rkpvb2-load|rkpvb2-unload|rkpvb2-log}"
     exit 1 ;;
 esac

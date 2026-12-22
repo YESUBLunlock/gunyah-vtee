@@ -30,6 +30,8 @@ export interface KeyboxMeta {
 
 export interface CompatInfo {
   loaded?: boolean;
+  available?: boolean;
+  helper?: boolean;
   slots?: number;
   sig_bytes?: number;
   d2i_patched?: number;

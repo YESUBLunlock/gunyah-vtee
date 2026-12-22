@@ -43,6 +43,8 @@ cp "$ROOT/02_rkpvb2_lkm/build/rkpvb2.ko" \
    "$ROOT/02_rkpvb2_lkm/build/rkpvb_sym" \
    "$ROOT/02_rkpvb2_lkm/build/lkmloader" \
    "$ROOT/02_rkpvb2_lkm/load.sh" \
+   "$ROOT/02_rkpvb2_lkm/unload.sh" \
+   "$ROOT/02_rkpvb2_lkm/helper.sh" \
    "$OUT/rkpvb2/"
 cp -rf "$ROOT/04_webui_src/dist/"* "$OUT/webroot/"
 

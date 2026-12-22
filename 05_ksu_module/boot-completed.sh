@@ -2,7 +2,11 @@
 MOD="${0%/*}"
 STATE="/data/adb/gunyah_vtee"
 
-if [ -f "$STATE/rkpvb2_autoload" ]; then
+if [ -x "$MOD/rkpvb2/helper.sh" ]; then
+  "$MOD/rkpvb2/helper.sh" >/dev/null 2>&1 </dev/null &
+fi
+
+if [ -f "$STATE/rkpvb2_autoload" ] && [ -x "$MOD/rkpvb2/load.sh" ]; then
   (
     sleep 12
     "$MOD/rkpvb2/load.sh" boot

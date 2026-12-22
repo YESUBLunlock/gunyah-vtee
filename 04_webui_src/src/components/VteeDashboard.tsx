@@ -257,6 +257,7 @@ export default function VteeDashboard() {
   const [patchInput, setPatchInput] = useState("");
   const [savingPatch, setSavingPatch] = useState(false);
   const [busyToggle, setBusyToggle] = useState<Record<string, boolean>>({});
+  const [busyLkm, setBusyLkm] = useState<"load" | "unload" | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [logText, setLogText] = useState("");
 
@@ -717,6 +718,41 @@ export default function VteeDashboard() {
     const r = await ctl(["rkpvb2-log"]);
     setLogText((r.stdout || "").trim() || "暂无日志");
   }, [logOpen]);
+
+  const handleLkmAction = useCallback(
+    async (op: "load" | "unload") => {
+      const wasLoaded = !!status?.rkpvb2?.loaded;
+      setBusyLkm(op);
+      try {
+        const r = await ctl([op === "load" ? "rkpvb2-load" : "rkpvb2-unload"]);
+        if (r.errno !== 0) {
+          const lines = `${r.stdout}\n${r.stderr}`
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          showToast(lines[lines.length - 1] || "操作失败");
+        } else {
+          showToast(
+            op === "unload"
+              ? "已卸载内核模块"
+              : wasLoaded
+                ? "已重载内核模块"
+                : "已加载内核模块"
+          );
+          await fetchStatus(true);
+        }
+        if (logOpen) {
+          const lr = await ctl(["rkpvb2-log"]);
+          setLogText((lr.stdout || "").trim() || "暂无日志");
+        }
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : "操作异常");
+      } finally {
+        setBusyLkm(null);
+      }
+    },
+    [fetchStatus, logOpen, showToast, status?.rkpvb2?.loaded]
+  );
 
   const activeSet = scopeMode === "r2" ? r2Set : alSet;
   const scopeDirty =
@@ -2796,6 +2832,73 @@ export default function VteeDashboard() {
                         );
                       }}
                     />
+                  </div>
+
+                  <div
+                    className="px-4 py-2.5 flex items-center justify-between gap-3"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-medium">内核模块 (rkpvb2)</div>
+                      <div className="text-[11px] mt-0.5" style={{ color: "var(--ink-muted)" }}>
+                        {r2?.loaded
+                          ? r2?.helper
+                            ? "运行中 · 卸载时自动清空校验名单"
+                            : "运行中 · 首次使用需重启激活后台助手"
+                          : r2?.available === false
+                            ? "当前未安装 rkpvb2.ko"
+                            : r2?.helper
+                              ? "已卸载 · 可随时重新加载"
+                              : "未加载 · 首次使用需重启激活后台助手"}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {r2?.loaded ? (
+                        <>
+                          {r2?.available !== false && (
+                            <button
+                              type="button"
+                              disabled={busyLkm !== null}
+                              onClick={() => handleLkmAction("load")}
+                              className="px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              style={{
+                                backgroundColor: "var(--bg-panel)",
+                                borderColor: "var(--border-main)",
+                                color: "var(--ink-secondary)",
+                              }}
+                            >
+                              {busyLkm === "load" ? "重载中…" : "重载"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busyLkm !== null}
+                            onClick={() => handleLkmAction("unload")}
+                            className="px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                            style={{
+                              backgroundColor: "var(--bg-panel)",
+                              borderColor: "var(--border-main)",
+                              color: "var(--down-color)",
+                            }}
+                          >
+                            {busyLkm === "unload" ? "卸载中…" : "卸载"}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyLkm !== null || r2?.available === false}
+                          onClick={() => handleLkmAction("load")}
+                          className="px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                          style={{
+                            backgroundColor: "var(--accent)",
+                            color: "var(--accent-contrast)",
+                          }}
+                        >
+                          {busyLkm === "load" ? "加载中…" : "加载"}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div
