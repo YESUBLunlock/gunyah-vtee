@@ -72,10 +72,12 @@ log_msg() {
 
     set -- --os-version "$_osver" --cid "$CID" --port "$PORT"
     [ -s "$TS_DIR/keybox.xml" ] && set -- "$@" --keybox "$TS_DIR/keybox.xml"
-    if [ -s "$TS_DIR/strongbox_keybox.xml" ]; then
-        set -- "$@" --strongbox-keybox "$TS_DIR/strongbox_keybox.xml"
-    elif [ -s "$STATE_DIR/strongbox_keybox.xml" ]; then
-        set -- "$@" --strongbox-keybox "$STATE_DIR/strongbox_keybox.xml"
+    if [ ! -f "$STATE_DIR/hide_strongbox" ] && [ ! -f "$STATE_DIR/sb_passthrough" ]; then
+        if [ -s "$TS_DIR/strongbox_keybox.xml" ]; then
+            set -- "$@" --strongbox-keybox "$TS_DIR/strongbox_keybox.xml"
+        elif [ -s "$STATE_DIR/strongbox_keybox.xml" ]; then
+            set -- "$@" --strongbox-keybox "$STATE_DIR/strongbox_keybox.xml"
+        fi
     fi
     [ -s "$STATE_DIR/allowlist.txt" ] && set -- "$@" --allowlist "$STATE_DIR/allowlist.txt"
     [ -s "$TS_DIR/boot_key.bin" ] && set -- "$@" --boot-key "$TS_DIR/boot_key.bin"
@@ -89,6 +91,9 @@ log_msg() {
     [ -f "$STATE_DIR/strongbox_subca" ] && set -- "$@" --strongbox-subca
     [ -f "$STATE_DIR/rkp_passthrough" ] && set -- "$@" --rkp-passthrough
     [ -f "$STATE_DIR/hide_strongbox" ] && set -- "$@" --hide-strongbox
+    if [ -f "$STATE_DIR/sb_passthrough" ] && [ ! -f "$STATE_DIR/hide_strongbox" ]; then
+        set -- "$@" --sb-passthrough
+    fi
 
     "$MODDIR/bin/vtee_provision" "$@"
     "$MODDIR/bin/vtee_client" ping "$CID" "$PORT"

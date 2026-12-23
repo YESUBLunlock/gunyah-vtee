@@ -443,11 +443,13 @@ static int vtee_check_app_policy(
     uint32_t app_id_len,
     int *allow_out,
     int *rkp_pass_out,
-    int *hide_sb_out
+    int *hide_sb_out,
+    int *sb_pass_out
 ) {
     *allow_out = 1;
     *rkp_pass_out = 0;
     if (hide_sb_out) *hide_sb_out = 0;
+    if (sb_pass_out) *sb_pass_out = 0;
     uint8_t *vresp = NULL;
     uint32_t vresp_len = 0;
     if (vsock_vtee_call_raw(VTEE_OP_CHECK_APP, app_id, app_id_len,
@@ -459,8 +461,9 @@ static int vtee_check_app_policy(
         vtee_check_app_resp_t cr;
         memcpy(&cr, vresp, sizeof(cr));
         *allow_out = (cr.allow != 0);
-        *rkp_pass_out = (cr.rkp_passthrough != 0);
+        *rkp_pass_out = ((cr.rkp_passthrough & VTEE_RKP_FLAG_PASSTHROUGH) != 0);
         if (hide_sb_out) *hide_sb_out = (cr.hide_strongbox != 0);
+        if (sb_pass_out) *sb_pass_out = ((cr.rkp_passthrough & VTEE_RKP_FLAG_SB_PASSTHROUGH) != 0);
     }
     free(vresp);
     return 0;
@@ -479,8 +482,8 @@ static binder_status_t vtee_km_onTransact(
     }
     if (g_ndk_ready && g_sec_level == VTEE_SEC_STRONGBOX &&
         (code == KM_TXN_GENERATE_KEY || code == KM_TXN_IMPORT_KEY || code == KM_TXN_IMPORT_WRAPPED_KEY)) {
-        int dummy_allow = 1, dummy_rkp = 0, hide_sb = 0;
-        vtee_check_app_policy(NULL, 0, &dummy_allow, &dummy_rkp, &hide_sb);
+        int dummy_allow = 1, dummy_rkp = 0, hide_sb = 0, sb_pass = 0;
+        vtee_check_app_policy(NULL, 0, &dummy_allow, &dummy_rkp, &hide_sb, &sb_pass);
         if (hide_sb != 0 && out != NULL) {
             AStatus *st = AStatus_fromServiceSpecificError(-68); /* HARDWARE_TYPE_UNAVAILABLE */
             binder_status_t rc = g_ndk.AParcel_writeStatusHeader(out, st);
@@ -488,6 +491,10 @@ static binder_status_t vtee_km_onTransact(
             shim_log(ANDROID_LOG_INFO, "strongbox hidden -> HARDWARE_TYPE_UNAVAILABLE (-68) code=%u rc=%d",
                      code, (int)rc);
             return rc;
+        }
+        if (sb_pass != 0) {
+            shim_log(ANDROID_LOG_INFO, "strongbox hw passthrough -> real chip code=%u", code);
+            return g_orig_km_on_transact(binder, code, in, out);
         }
     }
     if (!g_ndk_ready || code != KM_TXN_GENERATE_KEY) {
@@ -507,7 +514,7 @@ static binder_status_t vtee_km_onTransact(
     int app_allowed = 1;
     int rkp_pass = 0;
     if (prc == 0 && info.has_challenge && !want_vtak_child) {
-        vtee_check_app_policy(info.app_id, info.app_id_len, &app_allowed, &rkp_pass, NULL);
+        vtee_check_app_policy(info.app_id, info.app_id_len, &app_allowed, &rkp_pass, NULL, NULL);
         if (!app_allowed) {
             shim_log(ANDROID_LOG_INFO, "genkey passthrough (not allowlisted, sec=%u app_id=%u)",
                      g_sec_level, info.app_id_len);
@@ -612,21 +619,13 @@ static binder_status_t vtee_km_onTransact(
 }
 
 static int vtee_is_rkp_passthrough(void) {
-    uint8_t *vresp = NULL;
-    uint32_t vresp_len = 0;
-    if (vsock_vtee_call_raw(VTEE_OP_PING, NULL, 0, sizeof(vtee_ping_resp_t),
-                            &vresp, &vresp_len) != 0) {
-        free(vresp);
+    int dummy_allow = 1, rkp_pass = 0, hide_sb = 0, sb_pass = 0;
+    if (vtee_check_app_policy(NULL, 0, &dummy_allow, &rkp_pass, &hide_sb, &sb_pass) != 0) {
         return 0;
     }
-    int pass = 0;
-    if (vresp_len >= sizeof(vtee_ping_resp_t)) {
-        vtee_ping_resp_t pr;
-        memcpy(&pr, vresp, sizeof(pr));
-        pass = (pr.rkp_passthrough != 0);
-    }
-    free(vresp);
-    return pass;
+    if (rkp_pass) return 1;
+    if (g_sec_level == VTEE_SEC_STRONGBOX && sb_pass && !hide_sb) return 1;
+    return 0;
 }
 
 static binder_status_t vtee_rkp_onTransact(

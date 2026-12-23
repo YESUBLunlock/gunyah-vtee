@@ -54,6 +54,10 @@
 #define VTEE_SEC_TEE 1u
 #define VTEE_SEC_STRONGBOX 2u
 
+/* Bitmask flags carried in vtee_config_req_t.rkp_passthrough (ABI-compatible) */
+#define VTEE_RKP_FLAG_PASSTHROUGH    (1u << 0)
+#define VTEE_RKP_FLAG_SB_PASSTHROUGH (1u << 1)
+
 #define VTEE_ALG_RSA 1u
 #define VTEE_ALG_EC 3u
 

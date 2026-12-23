@@ -9,6 +9,7 @@ export interface VmInfo {
   patchlist?: number;
   rkp_patch?: number;
   rkp_pass?: number;
+  sb_pass?: number;
   hide_sb?: number;
   sign_count?: number;
   rss_kb?: number;
@@ -50,6 +51,7 @@ export interface CompatInfo {
 
 export interface VteeFlags {
   rkp_passthrough?: boolean;
+  sb_passthrough?: boolean;
   hide_strongbox?: boolean;
   security_patch?: string;
 }
@@ -74,6 +76,7 @@ export interface VteeStatus {
   vm: VmInfo;
   keybox: KeyboxMeta;
   sb_keybox?: KeyboxMeta;
+  sb_hw_chain?: KeyboxMeta;
   rkpvb2: CompatInfo;
   flags: VteeFlags;
   auto_renew?: AutoRenewInfo;

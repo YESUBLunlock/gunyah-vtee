@@ -228,6 +228,9 @@ export default function VteeDashboard() {
   }>({ text: "未核验", tone: "neutral", busy: false });
   const [sbSwitching, setSbSwitching] = useState<string | null>(null);
   const [sbClearing, setSbClearing] = useState(false);
+  const [sbCertBusy, setSbCertBusy] = useState(false);
+  const [sbCertLog, setSbCertLog] = useState<string | null>(null);
+  const [sbPassConfirm, setSbPassConfirm] = useState(false);
 
   const [certModalOpen, setCertModalOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -671,6 +674,40 @@ export default function VteeDashboard() {
       setSbClearing(false);
     }
   }, [fetchStatus, loadKeyboxes, showToast]);
+
+  const handleRunSbRkpCertify = useCallback(async () => {
+    setSbCertBusy(true);
+    setSbCertLog("正在临时放行 RKP 通道并调用本机 StrongBox 安全芯片向 Google 签发证书链…");
+    try {
+      const r = await ctl(["sb-rkp-certify"]);
+      const out = `${r.stdout}${r.stderr ? `\n${r.stderr}` : ""}`.trim() || "完成";
+      setSbCertLog(out);
+      showToast(r.errno === 0 ? "已签发本机硬件 StrongBox 链" : "硬件签发失败");
+      if (r.errno === 0) {
+        await fetchStatus(true);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "操作异常";
+      setSbCertLog(msg);
+      showToast(msg);
+    } finally {
+      setSbCertBusy(false);
+    }
+  }, [fetchStatus, showToast]);
+
+  const handleToggleSbPassthrough = useCallback(
+    async (next: boolean) => {
+      setSbPassConfirm(false);
+      await handleToggle(
+        "sbpass",
+        next,
+        ["set-sb-pass", next ? "1" : "0"],
+        "已开启 StrongBox 真硬件直通（注意可能掉 STRONG）",
+        "已关闭 StrongBox 硬件直通，恢复本地托管"
+      );
+    },
+    [handleToggle]
+  );
 
   const handleToggleApp = useCallback(
     (pkg: string) => {
@@ -1800,9 +1837,19 @@ export default function VteeDashboard() {
                     },
                     {
                       title: "系统选项",
-                      tag: flags?.hide_strongbox ? "隐藏 SB" : "默认",
+                      tag: flags?.sb_passthrough
+                        ? "SB 直通"
+                        : flags?.hide_strongbox
+                        ? "隐藏 SB"
+                        : "默认",
                       l1: flags?.security_patch || "—",
-                      l2: `StrongBox ${flags?.hide_strongbox ? "已隐藏" : "显示"}`,
+                      l2: `StrongBox ${
+                        flags?.sb_passthrough
+                          ? "真硬件直通"
+                          : flags?.hide_strongbox
+                          ? "已隐藏"
+                          : "显示"
+                      }`,
                       tab: "settings" as NavTab,
                       active: false,
                     },
@@ -2204,6 +2251,12 @@ export default function VteeDashboard() {
               {(() => {
                 const sbKb = status?.sb_keybox;
                 const sbOk = Boolean(sbKb?.ok);
+                const sbHw = status?.sb_hw_chain;
+                const sbHwOk = Boolean(sbHw?.ok);
+                const sbHwExpDt = parseAsn(sbHw?.not_after);
+                const sbHwDays = sbHwExpDt
+                  ? Math.max(0, Math.ceil((sbHwExpDt.getTime() - Date.now()) / 86400000))
+                  : null;
                 const sbExpDt = parseAsn(sbKb?.not_after);
                 const sbDays = sbExpDt
                   ? Math.max(0, Math.ceil((sbExpDt.getTime() - Date.now()) / 86400000))
@@ -2234,14 +2287,18 @@ export default function VteeDashboard() {
                         <span
                           className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
                           style={
-                            sbOk && vm?.sb_ec_ca
+                            flags?.sb_passthrough
+                              ? { backgroundColor: "var(--warn-soft)", color: "var(--warn-color)" }
+                              : sbOk && vm?.sb_ec_ca
                               ? { backgroundColor: "var(--up-soft)", color: "var(--up-color)" }
                               : flags?.hide_strongbox
                               ? { backgroundColor: "var(--bg-chip)", color: "var(--ink-secondary)" }
                               : { backgroundColor: "var(--bg-chip)", color: "var(--ink-muted)" }
                           }
                         >
-                          {sbOk && vm?.sb_ec_ca
+                          {flags?.sb_passthrough
+                            ? "真硬件直通"
+                            : sbOk && vm?.sb_ec_ca
                             ? "已加载"
                             : flags?.hide_strongbox
                             ? "已回落纯 TEE"
@@ -2331,6 +2388,14 @@ export default function VteeDashboard() {
                             {sbKb?.serial || "—"}
                             {sbKb?.build_date ? ` · 编译 ${fmtBuildDate(sbKb.build_date)}` : ""}
                           </div>
+                          {flags?.sb_passthrough && (
+                            <div
+                              className="text-[11px] pt-0.5"
+                              style={{ color: "var(--warn-color)" }}
+                            >
+                              当前已开启真硬件直通，本地 StrongBox 凭据已暂停（关闭直通即自动恢复）
+                            </div>
+                          )}
                           {flags?.hide_strongbox && (
                             <div
                               className="text-[11px] pt-0.5"
@@ -2389,6 +2454,192 @@ export default function VteeDashboard() {
                           label="StrongBox 到期与吊销自动降级"
                           onClick={() => handleToggleSbGuard(!(ar?.sb_guard !== false))}
                         />
+                      </div>
+                    </div>
+
+                    {/* Hardware StrongBox RKP Issuance & Passthrough (Caution Panel) */}
+                    <div
+                      className="border-t divide-y"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      <div
+                        className="px-4 py-2.5"
+                        style={{
+                          backgroundColor: "var(--warn-soft)",
+                          borderLeft: "3px solid var(--warn-color)",
+                        }}
+                      >
+                        <div
+                          className="text-[11.5px] font-semibold"
+                          style={{ color: "var(--warn-color)" }}
+                        >
+                          本机硬件 StrongBox（谨慎使用 · 可能导致掉 STRONG）
+                        </div>
+                        <div
+                          className="text-[11px] mt-0.5 leading-relaxed"
+                          style={{ color: "var(--ink-secondary)" }}
+                        >
+                          本机安全芯片生成的 StrongBox 私钥锁在硬件内，无法导出为 keybox.xml；签发仅输出只读证书链。若开启下方「StrongBox 真硬件直通」，应用将直接验证本机真实解锁态（orange），极易导致 Play Integrity 掉 STRONG，日常请保持关闭。
+                        </div>
+                      </div>
+
+                      <div
+                        className="px-4 py-2.5 flex items-center justify-between gap-3"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium">本机硬件签发 StrongBox 链</div>
+                          {sbHwOk ? (
+                            <div className="space-y-0.5 mt-0.5">
+                              <div
+                                className="text-[11px] flex flex-wrap items-center gap-x-1.5"
+                                style={{ color: "var(--ink-secondary)" }}
+                              >
+                                <span>{sbHw?.mfr || "本机硬件"}</span>
+                                <span>·</span>
+                                <span>{batchText(sbHw)}</span>
+                                <span>·</span>
+                                <span>{vbText(sbHw?.vb_state)}</span>
+                                {sbHwDays !== null && (
+                                  <>
+                                    <span>·</span>
+                                    <span className="font-tech">
+                                      剩 {sbHwDays} 天（至 {fmtDate(sbHwExpDt)}）
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                              <div
+                                className="font-code text-[10.5px] break-all"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                {sbHw?.serial || "—"} · 已导出 Download/vtee_strongbox_hw_chain.pem
+                              </div>
+                            </div>
+                          ) : (
+                            <div
+                              className="text-[11px] mt-0.5"
+                              style={{ color: "var(--ink-muted)" }}
+                            >
+                              临时放行通道向 Google 签发本机芯片链并导出 PEM（不改动当前凭据，不影响 STRONG）
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={sbCertBusy || !!flags?.hide_strongbox}
+                          onClick={handleRunSbRkpCertify}
+                          className="px-2.5 py-1 rounded-md border text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+                          style={{
+                            backgroundColor: "var(--bg-panel)",
+                            borderColor: "var(--border-main)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          {sbCertBusy ? "签发中…" : "签发硬件链"}
+                        </button>
+                      </div>
+
+                      <div
+                        className="px-4 py-2.5 space-y-2"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium">StrongBox 真硬件直通</div>
+                            <div
+                              className="text-[11px] mt-0.5"
+                              style={{
+                                color: flags?.sb_passthrough
+                                  ? "var(--warn-color)"
+                                  : "var(--ink-muted)",
+                              }}
+                            >
+                              {flags?.sb_passthrough
+                                ? "已开启：StrongBox 签名直通本机芯片（解锁态 orange，可能掉 STRONG；首次升级需重启一次）"
+                                : "跳过本地托管凭据，由本机安全芯片直接响应 StrongBox 签名（与隐藏互斥）"}
+                            </div>
+                          </div>
+                          <ToggleSwitch
+                            checked={!!flags?.sb_passthrough}
+                            disabled={!!busyToggle.sbpass}
+                            label="StrongBox 真硬件直通"
+                            onClick={() => {
+                              if (flags?.sb_passthrough) {
+                                handleToggleSbPassthrough(false);
+                              } else {
+                                setSbPassConfirm((v) => !v);
+                              }
+                            }}
+                          />
+                        </div>
+
+                        <div
+                          className="accordion-content"
+                          data-open={sbPassConfirm && !flags?.sb_passthrough ? "true" : "false"}
+                        >
+                          <div className="accordion-inner">
+                            <div
+                              className="mt-1 p-2.5 rounded-md border space-y-2"
+                              style={{
+                                backgroundColor: "var(--warn-soft)",
+                                borderColor: "var(--warn-color)",
+                              }}
+                            >
+                              <div
+                                className="text-[11.5px] font-medium leading-snug"
+                                style={{ color: "var(--warn-color)" }}
+                              >
+                                开启后应用将直接收到本机芯片的真实解锁态（orange）证书链，可能导致 Play Integrity 掉 STRONG。确定继续？
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={!!busyToggle.sbpass}
+                                  onClick={() => handleToggleSbPassthrough(true)}
+                                  className="px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                                  style={{
+                                    backgroundColor: "var(--warn-color)",
+                                    color: "#ffffff",
+                                  }}
+                                >
+                                  确认开启（可能掉 STRONG）
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSbPassConfirm(false)}
+                                  className="px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer"
+                                  style={{
+                                    backgroundColor: "var(--bg-panel)",
+                                    borderColor: "var(--border-main)",
+                                    color: "var(--ink-secondary)",
+                                  }}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        className="accordion-content"
+                        data-open={sbCertLog !== null ? "true" : "false"}
+                      >
+                        <div className="accordion-inner">
+                          {sbCertLog !== null && (
+                            <pre
+                              className="m-0 px-4 py-2.5 text-[11px] leading-relaxed whitespace-pre-wrap break-all max-h-48 overflow-auto"
+                              style={{
+                                backgroundColor: "var(--bg-subtle)",
+                                color: "var(--ink-secondary)",
+                              }}
+                            >
+                              {sbCertLog}
+                            </pre>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </section>

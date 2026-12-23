@@ -141,7 +141,7 @@ do_reprovision() {
 
   set -- --os-version "$_osver" --cid "$CID" --port "$PORT"
   [ -s "$TS/keybox.xml" ] && set -- "$@" --keybox "$TS/keybox.xml"
-  if [ ! -f "$STATE/hide_strongbox" ]; then
+  if [ ! -f "$STATE/hide_strongbox" ] && [ ! -f "$STATE/sb_passthrough" ]; then
     if [ -s "$TS/strongbox_keybox.xml" ]; then
       set -- "$@" --strongbox-keybox "$TS/strongbox_keybox.xml"
     elif [ -s "$STATE/strongbox_keybox.xml" ]; then
@@ -165,6 +165,9 @@ do_reprovision() {
   [ -f "$STATE/strongbox_subca" ] && set -- "$@" --strongbox-subca
   [ -f "$STATE/rkp_passthrough" ] && set -- "$@" --rkp-passthrough
   [ -f "$STATE/hide_strongbox" ] && set -- "$@" --hide-strongbox
+  if [ -f "$STATE/sb_passthrough" ] && [ ! -f "$STATE/hide_strongbox" ]; then
+    set -- "$@" --sb-passthrough
+  fi
   "$PROV" "$@"
   sync_rkpvb2_sig
 }
@@ -209,6 +212,8 @@ cmd_status() {
   elif [ -s "$STATE/strongbox_keybox.xml" ]; then
     _sb_kb=$("$KBINFO" "$STATE/strongbox_keybox.xml" 2>/dev/null || echo '{"ok":false}')
   fi
+  _sb_hw='{"ok":false}'
+  [ -s "$STATE/sb_hw_chain.pem" ] && _sb_hw=$("$KBINFO" "$STATE/sb_hw_chain.pem" 2>/dev/null || echo '{"ok":false}')
 
   _r2_loaded="false"
   _r2_d2i=0; _r2_ecdsa=0; _r2_dbg=0; _r2_uids=""
@@ -249,7 +254,12 @@ cmd_status() {
       case "$_l" in all=*) _sp_line="${_l#all=}"; break ;; esac
     done < "$TS/security_patch.txt"
   fi
+  _rkpp_raw="${_rkpp:-0}"
+  case "$_rkpp_raw" in ''|*[!0-9]*) _rkpp_raw=0 ;; esac
+  _rkp_bit=$(( _rkpp_raw & 1 ))
+  _sb_bit=$(( (_rkpp_raw >> 1) & 1 ))
   _f_rkpp="false"; [ -f "$STATE/rkp_passthrough" ] && _f_rkpp="true"
+  _f_sbpass="false"; [ -f "$STATE/sb_passthrough" ] && _f_sbpass="true"
   _f_hsb="false"; [ -f "$STATE/hide_strongbox" ] && _f_hsb="true"
   _today=$(date +%Y-%m-%d)
   _fp=$(getprop ro.build.fingerprint 2>/dev/null)
@@ -260,12 +270,12 @@ cmd_status() {
   _sb_gd="true"; [ "$AR_SB_GUARD" = "0" ] && _sb_gd="false"
   _ar_alive="false"; ar_daemon_alive && _ar_alive="true"
 
-  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s","sb_guard":%s,"sb_last_check":%s,"sb_last_result":"%s","sb_last_msg":"%s"}}\n' \
+  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"sb_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"sb_hw_chain":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"sb_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s","sb_guard":%s,"sb_last_check":%s,"sb_last_result":"%s","sb_last_msg":"%s"}}\n' \
     "$_today" "$(jstr "$_fp")" \
-    "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_sbecca:-0}" "${_sbeccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "${_rkpp:-0}" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
-    "$_kb" "$_sb_kb" \
+    "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_sbecca:-0}" "${_sbeccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "$_rkp_bit" "$_sb_bit" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
+    "$_kb" "$_sb_kb" "$_sb_hw" \
     "$_r2_loaded" "$_r2_avail" "$_r2_helper" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
-    "$_f_rkpp" "$_f_hsb" "$_sp_line" \
+    "$_f_rkpp" "$_f_sbpass" "$_f_hsb" "$_sp_line" \
     "$_ar_en" "${AR_DAYS:-2}" "$_ar_alive" "${AR_LAST_CHECK:-0}" "${AR_LAST_OK:-0}" "$(jstr "$AR_LAST_RES")" "$(jstr "$AR_LAST_MSG")" \
     "$_sb_gd" "${SB_LAST_CHECK:-0}" "$(jstr "$SB_LAST_RES")" "$(jstr "$SB_LAST_MSG")"
 }
@@ -275,6 +285,18 @@ cmd_set_rkp_pass() {
     touch "$STATE/rkp_passthrough"
   else
     rm -f "$STATE/rkp_passthrough"
+  fi
+  do_reprovision
+}
+
+cmd_set_sb_pass() {
+  if [ "$1" = "1" ]; then
+    [ -f "$STATE/hide_strongbox" ] && sync_hide_sb_files 0
+    touch "$STATE/sb_passthrough"
+    ar_log "CONFIG sb_passthrough=1 (real StrongBox hardware passthrough)"
+  else
+    rm -f "$STATE/sb_passthrough"
+    ar_log "CONFIG sb_passthrough=0 (restored vTEE StrongBox)"
   fi
   do_reprovision
 }
@@ -336,6 +358,7 @@ sync_hide_sb_files() {
 
 cmd_set_hide_sb() {
   if [ "$1" = "1" ]; then
+    rm -f "$STATE/sb_passthrough"
     sync_hide_sb_files 1
   else
     sync_hide_sb_files 0
@@ -381,6 +404,89 @@ cmd_rkp_sign() {
   _ser=$(printf '%s' "$_meta" | sed -n 's/.*"serial":"\([^"]*\)".*/\1/p')
   _exp=$(printf '%s' "$_meta" | sed -n 's/.*"not_after":"\([^"]*\)".*/\1/p')
   ar_log "OK signed serial=${_ser:-?} exp=${_exp:-?}"
+  return 0
+}
+
+cmd_sb_rkp_certify() {
+  if [ -f "$STATE/hide_strongbox" ]; then
+    echo "ERR: 当前已开启「隐藏 StrongBox」，请先关闭并重启后再试"
+    return 1
+  fi
+
+  _rp_list=$(cmd remote_provisioning list </dev/null 2>&1 || true)
+  if ! printf '%s\n' "$_rp_list" | grep -qi 'strongbox'; then
+    echo "ERR: 系统未检测到 StrongBox RKP 服务 (${_rp_list:-empty})"
+    return 1
+  fi
+
+  _had_rkpp=0
+  [ -f "$STATE/rkp_passthrough" ] && _had_rkpp=1
+  _sb_cert_restore() {
+    if [ "$_had_rkpp" -eq 0 ] && [ -f "$STATE/rkp_passthrough" ]; then
+      rm -f "$STATE/rkp_passthrough"
+      do_reprovision >/dev/null 2>&1 || true
+    fi
+  }
+  trap '_sb_cert_restore' EXIT INT TERM
+
+  if [ "$_had_rkpp" -eq 0 ]; then
+    touch "$STATE/rkp_passthrough"
+    if ! do_reprovision >/dev/null 2>&1; then
+      _sb_cert_restore
+      trap - EXIT INT TERM
+      echo "ERR: 临时开启 RKP 硬件通道失败"
+      return 1
+    fi
+  fi
+
+  _pem_tmp="$STATE/.sb_hw_chain.tmp"
+  rm -f "$_pem_tmp"
+  _raw_txt=$(cmd remote_provisioning certify strongbox </dev/null 2>&1)
+  _crc=$?
+  _sb_cert_restore
+  trap - EXIT INT TERM
+
+  if [ "$_crc" -ne 0 ] || ! printf '%s\n' "$_raw_txt" | grep -q 'BEGIN CERTIFICATE'; then
+    _err_snip=$(printf '%s\n' "$_raw_txt" | head -n 8)
+    rm -f "$_pem_tmp"
+    ar_log "ERROR sb_rkp_certify failed rc=$_crc"
+    echo "ERR: 本机硬件 StrongBox 签发失败 (rc=$_crc)"
+    [ -n "$_err_snip" ] && printf '%s\n' "$_err_snip"
+    return 1
+  fi
+
+  printf '%s\n' "$_raw_txt" | awk '{gsub(/\r/,"")} /-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{p=0}' > "$_pem_tmp"
+
+  _meta=$("$KBINFO" "$_pem_tmp" 2>/dev/null || echo '{"ok":false}')
+  case "$_meta" in
+    *'"ok":true'*) ;;
+    *)
+      rm -f "$_pem_tmp"
+      ar_log "ERROR sb_rkp_certify validation failed"
+      echo "ERR: 证书链校验失败: $_meta"
+      return 1 ;;
+  esac
+
+  mv -f "$_pem_tmp" "$STATE/sb_hw_chain.pem"
+  chmod 0600 "$STATE/sb_hw_chain.pem"
+  _exp_path="/storage/emulated/0/Download/vtee_strongbox_hw_chain.pem"
+  _exported=0
+  if [ -d /storage/emulated/0/Download ]; then
+    if cp -f "$STATE/sb_hw_chain.pem" "$_exp_path" 2>/dev/null; then
+      chmod 0644 "$_exp_path" 2>/dev/null || true
+      _exported=1
+    fi
+  fi
+  _ser=$(printf '%s' "$_meta" | sed -n 's/.*"serial":"\([^"]*\)".*/\1/p')
+  _exp=$(printf '%s' "$_meta" | sed -n 's/.*"not_after":"\([^"]*\)".*/\1/p')
+  _mfr=$(printf '%s' "$_meta" | sed -n 's/.*"mfr":"\([^"]*\)".*/\1/p')
+  _vb=$(printf '%s' "$_meta" | sed -n 's/.*"vb_state":"\([^"]*\)".*/\1/p')
+  ar_log "OK sb_rkp_certify mfr=${_mfr:-?} vb=${_vb:-?} serial=${_ser:-?} exp=${_exp:-?}"
+  echo "OK: 本机硬件 StrongBox RKP 证书链签发成功"
+  echo "Saved: $STATE/sb_hw_chain.pem"
+  [ "$_exported" -eq 1 ] && echo "Exported: $_exp_path"
+  echo "Warn: 私钥锁在 StrongBox 安全芯片内无法导出为 keybox.xml；如需启用真硬件直通请谨慎（解锁态 orange 可能导致 Play Integrity 掉 STRONG）"
+  echo "Meta: $_meta"
   return 0
 }
 
@@ -451,6 +557,14 @@ cmd_sb_health_check() {
 
   _now=$(date +%s)
   SB_LAST_CHECK="$_now"
+
+  if [ -f "$STATE/sb_passthrough" ]; then
+    SB_LAST_RES="passthrough"
+    SB_LAST_MSG="已开启 StrongBox 真硬件直通，跳过自动降级"
+    ar_write_state
+    echo "SB_PASSTHROUGH: $SB_LAST_MSG"
+    return 0
+  fi
 
   _sb_file=""
   if [ -s "$TS/strongbox_keybox.xml" ]; then
@@ -823,6 +937,7 @@ cmd_use_sb_keybox() {
     chmod 0600 "$TS/strongbox_keybox.xml"
   fi
   [ -f "$STATE/hide_strongbox" ] && sync_hide_sb_files 0
+  rm -f "$STATE/sb_passthrough"
   do_reprovision
   ar_sync_daemon
 }
@@ -1091,9 +1206,11 @@ case "$1" in
   status)               cmd_status ;;
   reprovision)          do_reprovision ;;
   set-rkp-pass)         cmd_set_rkp_pass "$2" ;;
+  set-sb-pass)          cmd_set_sb_pass "$2" ;;
   set-hide-sb)          cmd_set_hide_sb "$2" ;;
   rkp-sign)             cmd_rkp_sign 0 ;;
   rkp-renew)            cmd_rkp_sign 1 ;;
+  sb-rkp-certify)       cmd_sb_rkp_certify ;;
   set-auto-renew)       cmd_set_auto_renew "$2" "$3" ;;
   set-sb-guard)         cmd_set_sb_guard "$2" ;;
   sb-health-check)      cmd_sb_health_check "${2:-manual}" ;;
@@ -1115,6 +1232,6 @@ case "$1" in
   rkpvb2-unload)        rkpvb2_dispatch unload ;;
   rkpvb2-log)           cmd_rkpvb2_log ;;
   *)
-    echo "Usage: vtee_ctl.sh {status|reprovision|set-rkp-pass|set-hide-sb|rkp-sign|rkp-renew|set-auto-renew|set-sb-guard|sb-health-check|auto-renew-check|auto-renew-log|crl-check|list-keyboxes|use-keybox|use-sb-keybox|clear-sb-keybox|set-patch|list-apps|set-allowlist|rkpvb2-set-apps|rkpvb2-set-debug|rkpvb2-set-window|rkpvb2-set-autoload|rkpvb2-load|rkpvb2-unload|rkpvb2-log}"
+    echo "Usage: vtee_ctl.sh {status|reprovision|set-rkp-pass|set-sb-pass|set-hide-sb|rkp-sign|rkp-renew|sb-rkp-certify|set-auto-renew|set-sb-guard|sb-health-check|auto-renew-check|auto-renew-log|crl-check|list-keyboxes|use-keybox|use-sb-keybox|clear-sb-keybox|set-patch|list-apps|set-allowlist|rkpvb2-set-apps|rkpvb2-set-debug|rkpvb2-set-window|rkpvb2-set-autoload|rkpvb2-load|rkpvb2-unload|rkpvb2-log}"
     exit 1 ;;
 esac
