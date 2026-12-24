@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define KM_IRPC_DESC "android.hardware.security.keymint.IRemotelyProvisionedComponent"
@@ -28,6 +29,18 @@ static uint32_t g_sec_level = VTEE_SEC_TEE;
 static int g_is_keymint_proc = 0;
 static int g_is_soter_proc = 0;
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+
+static pthread_mutex_t g_patch_mu = PTHREAD_MUTEX_INITIALIZER;
+static km_patch_levels_t g_cached_pl = {0};
+static int g_cached_sb_pass = 0;
+static int g_cached_pl_valid = 0;
+static int64_t g_cached_pl_ms = 0;
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
 
 __attribute__((format(printf, 2, 3)))
 static void shim_log(int prio, const char *fmt, ...) {
@@ -287,6 +300,72 @@ static int vsock_vtee_call(
                                min_resp_len, resp_buf_out, resp_len_out);
 }
 
+static int vtee_get_cached_patch_levels(km_patch_levels_t *out, int *sb_pass_out) {
+    int64_t now = monotonic_ms();
+    pthread_mutex_lock(&g_patch_mu);
+    if (g_cached_pl_valid && (now - g_cached_pl_ms) < 5000LL) {
+        *out = g_cached_pl;
+        if (sb_pass_out) *sb_pass_out = g_cached_sb_pass;
+        pthread_mutex_unlock(&g_patch_mu);
+        return 1;
+    }
+    if (!g_cached_pl_valid && g_cached_pl_ms != 0 && (now - g_cached_pl_ms) < 1000LL) {
+        pthread_mutex_unlock(&g_patch_mu);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_patch_mu);
+
+    uint8_t *vresp = NULL;
+    uint32_t vresp_len = 0;
+    if (vsock_vtee_call_raw(VTEE_OP_PING, NULL, 0, sizeof(vtee_ping_resp_t),
+                            &vresp, &vresp_len) == 0 &&
+        vresp_len >= sizeof(vtee_ping_resp_t)) {
+        vtee_ping_resp_t pr;
+        memcpy(&pr, vresp, sizeof(pr));
+        free(vresp);
+        if (pr.config_ready != 0) {
+            km_patch_levels_t pl = {
+                .os_version = pr.os_version,
+                .os_patchlevel = pr.os_patchlevel,
+                .vendor_patchlevel = pr.vendor_patchlevel,
+                .boot_patchlevel = pr.boot_patchlevel
+            };
+            int sb_p = ((pr.rkp_passthrough & VTEE_RKP_FLAG_SB_PASSTHROUGH) != 0);
+            pthread_mutex_lock(&g_patch_mu);
+            g_cached_pl = pl;
+            g_cached_sb_pass = sb_p;
+            g_cached_pl_valid = 1;
+            g_cached_pl_ms = now;
+            pthread_mutex_unlock(&g_patch_mu);
+            *out = pl;
+            if (sb_pass_out) *sb_pass_out = sb_p;
+            return 1;
+        }
+    } else {
+        free(vresp);
+    }
+
+    pthread_mutex_lock(&g_patch_mu);
+    g_cached_pl_ms = now;
+    if (g_cached_pl_valid) {
+        *out = g_cached_pl;
+        if (sb_pass_out) *sb_pass_out = g_cached_sb_pass;
+        pthread_mutex_unlock(&g_patch_mu);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_patch_mu);
+    return 0;
+}
+
+static void vtee_patch_kc_response(AParcel *out, int is_creation_result) {
+    if (!g_ndk_ready || !out) return;
+    km_patch_levels_t pl;
+    int sb_pass = 0;
+    if (!vtee_get_cached_patch_levels(&pl, &sb_pass)) return;
+    if (g_sec_level == VTEE_SEC_STRONGBOX && sb_pass) return;
+    km_patch_parcel_kc_inplace(&g_ndk, out, is_creation_result, &pl);
+}
+
 static int parse_cert_array(
     const uint8_t *cur,
     uint32_t rem,
@@ -435,6 +514,7 @@ static binder_status_t handle_gen_vtak(
         g_ndk.AParcel_setDataPosition(in, in_pos);
         return g_orig_km_on_transact(binder, code, in, out);
     }
+    vtee_patch_kc_response(out, 1);
     return STATUS_OK;
 }
 
@@ -497,6 +577,15 @@ static binder_status_t vtee_km_onTransact(
             return g_orig_km_on_transact(binder, code, in, out);
         }
     }
+    if (g_ndk_ready && (code == KM_TXN_IMPORT_KEY ||
+                        code == KM_TXN_IMPORT_WRAPPED_KEY ||
+                        code == KM_TXN_GET_KEY_CHARACTERISTICS)) {
+        binder_status_t bst = g_orig_km_on_transact(binder, code, in, out);
+        if (bst == STATUS_OK && out != NULL) {
+            vtee_patch_kc_response(out, code != KM_TXN_GET_KEY_CHARACTERISTICS);
+        }
+        return bst;
+    }
     if (!g_ndk_ready || code != KM_TXN_GENERATE_KEY) {
         return g_orig_km_on_transact(binder, code, in, out);
     }
@@ -531,7 +620,11 @@ static binder_status_t vtee_km_onTransact(
         }
         if (stripped_in) g_ndk.AParcel_delete(stripped_in);
         g_ndk.AParcel_setDataPosition(in, in_pos);
-        return g_orig_km_on_transact(binder, code, in, out);
+        binder_status_t bst = g_orig_km_on_transact(binder, code, in, out);
+        if (bst == STATUS_OK && out != NULL) {
+            vtee_patch_kc_response(out, 1);
+        }
+        return bst;
     }
 
     if (want_vtak_gen) {
@@ -615,6 +708,7 @@ static binder_status_t vtee_km_onTransact(
         g_ndk.AParcel_setDataPosition(in, in_pos);
         return g_orig_km_on_transact(binder, code, in, out);
     }
+    vtee_patch_kc_response(out, 1);
     return STATUS_OK;
 }
 

@@ -1225,6 +1225,7 @@ static int send_resp(int cfd, uint16_t op, uint32_t status, const void *payload,
 #define SOTER_ERR_OK 0
 #define SOTER_ERR_ASK_ABSENT (-5)
 #define SOTER_ERR_NO_KEY (-5)
+#define SOTER_ERR_USER_NOT_AUTHENTICATED (-26)
 #define SOTER_ERR_BAD_PARAM (-202)
 #define SOTER_ERR_EMPTY_CHALLENGE (-203)
 #define SOTER_ERR_BAD_SESSION (-204)
@@ -1654,13 +1655,10 @@ static void soter_handle_req(
             rh->soter_err = SOTER_ERR_NO_KEY;
             break;
         }
-        size_t slen = VTEE_SOTER_MAX_DATA;
-        if (soter_rsa_pss_sign(auth->pkey, sess->challenge, sess->challenge_len,
-                               data, &slen) == 0 &&
-            slen <= VTEE_SOTER_MAX_DATA) {
-            rh->data_len = (uint32_t)slen;
-            rh->soter_err = SOTER_ERR_OK;
-        }
+        /* Reject unauthenticated finishSign: real QTEE SOTER TA enforces
+         * hardware biometric authentication (HAT) bound to this session. */
+        rh->data_len = 0;
+        rh->soter_err = SOTER_ERR_USER_NOT_AUTHENTICATED;
         break;
     }
 

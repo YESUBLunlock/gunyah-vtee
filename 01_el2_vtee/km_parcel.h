@@ -51,6 +51,8 @@
 #define KM_TAG_TRUSTED_CONFIRMATION_REQUIRED 0x700001FCu
 #define KM_TAG_UNLOCKED_DEVICE_REQUIRED 0x700001FDu
 #define KM_TAG_CREATION_DATETIME 0x600002BDu
+#define KM_TAG_OS_VERSION 0x300002C1u
+#define KM_TAG_OS_PATCHLEVEL 0x300002C2u
 #define KM_TAG_ATTESTATION_CHALLENGE 0x900002C4u
 #define KM_TAG_ATTESTATION_APPLICATION_ID 0x900002C5u
 #define KM_TAG_ATTESTATION_ID_BRAND 0x900002C6u
@@ -61,6 +63,8 @@
 #define KM_TAG_ATTESTATION_ID_MEID 0x900002CBu
 #define KM_TAG_ATTESTATION_ID_MANUFACTURER 0x900002CCu
 #define KM_TAG_ATTESTATION_ID_MODEL 0x900002CDu
+#define KM_TAG_VENDOR_PATCHLEVEL 0x300002CEu
+#define KM_TAG_BOOT_PATCHLEVEL 0x300002CFu
 #define KM_TAG_DEVICE_UNIQUE_ATTESTATION 0x700002D0u
 #define KM_TAG_ATTESTATION_ID_SECOND_IMEI 0x900002D3u
 #define KM_TAG_CERTIFICATE_SERIAL 0x800003EEu
@@ -925,6 +929,155 @@ static inline int km_write_creation_result_with_chain(
     AParcel *final_out
 ) {
     return km_write_creation_result_full(n, hw_out, parsed, NULL, 0, certs, cert_lens, cert_count, final_out);
+}
+
+typedef struct {
+    uint32_t os_version;
+    uint32_t os_patchlevel;
+    uint32_t vendor_patchlevel;
+    uint32_t boot_patchlevel;
+} km_patch_levels_t;
+
+/* In-place patch of OS/patchlevel UINT tags inside KeyCharacteristics[] of a
+ * KeyCreationResult (is_creation_result=1) or getKeyCharacteristics reply (0).
+ * Leaves error parcels and parcel size completely unchanged. Returns count of
+ * patched fields (>= 0), or -1 on malformed parcel (position still restored). */
+static inline int km_patch_parcel_kc_inplace(
+    const km_ndk_t *n,
+    AParcel *p,
+    int is_creation_result,
+    const km_patch_levels_t *pl
+) {
+    if (!n || !p || !pl) return 0;
+    if (!pl->os_version && !pl->os_patchlevel &&
+        !pl->vendor_patchlevel && !pl->boot_patchlevel) {
+        return 0;
+    }
+
+    int32_t orig_pos = n->AParcel_getDataPosition(p);
+    int32_t orig_sz = n->AParcel_getDataSize(p);
+    if (orig_sz < 4) return 0;
+
+    int rc = 0;
+    if (n->AParcel_setDataPosition(p, 0) != STATUS_OK) {
+        return -1;
+    }
+
+    AStatus *st = NULL;
+    if (n->AParcel_readStatusHeader(p, &st) != STATUS_OK || !st) {
+        if (st) n->AStatus_delete(st);
+        n->AParcel_setDataPosition(p, orig_pos);
+        return -1;
+    }
+    bool is_ok = n->AStatus_isOk(st);
+    n->AStatus_delete(st);
+    if (!is_ok) {
+        n->AParcel_setDataPosition(p, orig_pos);
+        return 0;
+    }
+
+    if (is_creation_result) {
+        int32_t non_null = 0, total_size = 0;
+        if (n->AParcel_readInt32(p, &non_null) != STATUS_OK || non_null != 1) {
+            rc = -1;
+            goto restore;
+        }
+        int32_t tpos = n->AParcel_getDataPosition(p);
+        if (n->AParcel_readInt32(p, &total_size) != STATUS_OK ||
+            total_size < 4 || tpos > orig_sz - total_size) {
+            rc = -1;
+            goto restore;
+        }
+        km_bytes_t kb = {0};
+        if (n->AParcel_readByteArray(p, &kb, km_byte_alloc) != STATUS_OK) {
+            km_bytes_free(&kb);
+            rc = -1;
+            goto restore;
+        }
+        km_bytes_free(&kb);
+    }
+
+    int32_t kc_count = 0;
+    if (n->AParcel_readInt32(p, &kc_count) != STATUS_OK || kc_count < 0 || kc_count > 64) {
+        rc = -1;
+        goto restore;
+    }
+
+    int patched = 0;
+    for (int32_t i = 0; i < kc_count; i++) {
+        int32_t enn = 0, esz = 0;
+        if (n->AParcel_readInt32(p, &enn) != STATUS_OK) {
+            rc = -1;
+            goto restore;
+        }
+        if (enn == 0) continue;
+        int32_t esp = n->AParcel_getDataPosition(p);
+        if (n->AParcel_readInt32(p, &esz) != STATUS_OK ||
+            esz < 4 || esp > orig_sz - esz) {
+            rc = -1;
+            goto restore;
+        }
+        int32_t kc_end = esp + esz;
+
+        int32_t sec_level = -1;
+        int32_t auth_count = 0;
+        if (n->AParcel_readInt32(p, &sec_level) == STATUS_OK &&
+            n->AParcel_readInt32(p, &auth_count) == STATUS_OK &&
+            (sec_level == 1 || sec_level == 2) &&
+            auth_count > 0 && auth_count <= 256) {
+            for (int32_t j = 0; j < auth_count; j++) {
+                int32_t knn = 0, ksz = 0;
+                if (n->AParcel_readInt32(p, &knn) != STATUS_OK) break;
+                if (knn == 0) continue;
+                int32_t ksp = n->AParcel_getDataPosition(p);
+                if (n->AParcel_readInt32(p, &ksz) != STATUS_OK ||
+                    ksz < 4 || ksp > kc_end - ksz) {
+                    break;
+                }
+                int32_t kp_end = ksp + ksz;
+                uint32_t tag = 0;
+                int32_t vnn = 0, utag = 0;
+                if (n->AParcel_readUint32(p, &tag) == STATUS_OK &&
+                    n->AParcel_readInt32(p, &vnn) == STATUS_OK &&
+                    vnn != 0 &&
+                    n->AParcel_readInt32(p, &utag) == STATUS_OK &&
+                    utag == KM_VAL_INT) {
+                    uint32_t target = 0;
+                    if (tag == KM_TAG_BOOT_PATCHLEVEL) {
+                        target = pl->boot_patchlevel;
+                    } else if (tag == KM_TAG_VENDOR_PATCHLEVEL) {
+                        target = pl->vendor_patchlevel;
+                    } else if (tag == KM_TAG_OS_PATCHLEVEL) {
+                        target = pl->os_patchlevel;
+                    } else if (tag == KM_TAG_OS_VERSION) {
+                        target = pl->os_version;
+                    }
+                    if (target != 0) {
+                        int32_t vpos = n->AParcel_getDataPosition(p);
+                        int32_t cur_val = 0;
+                        if (vpos <= kp_end - 4 &&
+                            n->AParcel_readInt32(p, &cur_val) == STATUS_OK &&
+                            (uint32_t)cur_val != target) {
+                            if (n->AParcel_setDataPosition(p, vpos) == STATUS_OK &&
+                                n->AParcel_writeInt32(p, (int32_t)target) == STATUS_OK) {
+                                patched++;
+                            }
+                        }
+                    }
+                }
+                if (n->AParcel_setDataPosition(p, kp_end) != STATUS_OK) break;
+            }
+        }
+        if (n->AParcel_setDataPosition(p, kc_end) != STATUS_OK) {
+            rc = -1;
+            goto restore;
+        }
+    }
+    rc = patched;
+
+restore:
+    n->AParcel_setDataPosition(p, orig_pos);
+    return rc;
 }
 
 #endif
