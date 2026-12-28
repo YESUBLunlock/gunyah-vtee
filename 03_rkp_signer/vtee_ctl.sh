@@ -504,6 +504,15 @@ ar_start_daemon() {
   [ -x "$AR_DAEMON" ] && "$AR_DAEMON" live </dev/null >/dev/null 2>&1 &
 }
 
+ar_wake_daemon() {
+  if ar_daemon_alive; then
+    read -r _p < "$AR_PID" 2>/dev/null || _p=""
+    [ -n "$_p" ] && kill -USR1 "$_p" 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
 ar_sync_daemon() {
   ar_read_conf
   _has_sb=0
@@ -511,7 +520,9 @@ ar_sync_daemon() {
     _has_sb=1
   fi
   if [ "$AR_ENABLED" = "1" ] || { [ "$AR_SB_GUARD" = "1" ] && [ "$_has_sb" = "1" ]; }; then
-    ar_start_daemon
+    if ! ar_wake_daemon; then
+      ar_start_daemon
+    fi
   else
     ar_stop_daemon
   fi
@@ -555,6 +566,19 @@ cmd_sb_health_check() {
     return 0
   fi
 
+  _sb_lock="$STATE/.sb_check.lock"
+  if ! mkdir "$_sb_lock" 2>/dev/null; then
+    _lm=$(stat -c %Y "$_sb_lock" 2>/dev/null || echo 0)
+    _ln=$(date +%s)
+    if [ "$((_ln - _lm))" -gt 120 ]; then
+      rmdir "$_sb_lock" 2>/dev/null || true
+      mkdir "$_sb_lock" 2>/dev/null || { echo "SKIP: sb_check already running"; return 0; }
+    else
+      echo "SKIP: sb_check already running"
+      return 0
+    fi
+  fi
+
   _now=$(date +%s)
   SB_LAST_CHECK="$_now"
 
@@ -563,6 +587,7 @@ cmd_sb_health_check() {
     SB_LAST_MSG="已开启 StrongBox 真硬件直通，跳过自动降级"
     ar_write_state
     echo "SB_PASSTHROUGH: $SB_LAST_MSG"
+    rmdir "$_sb_lock" 2>/dev/null || true
     return 0
   fi
 
@@ -583,6 +608,7 @@ cmd_sb_health_check() {
     fi
     ar_write_state
     echo "SB_NONE: $SB_LAST_MSG"
+    rmdir "$_sb_lock" 2>/dev/null || true
     return 0
   fi
 
@@ -635,6 +661,7 @@ cmd_sb_health_check() {
     fi
     ar_write_state
     echo "SB_OK: $SB_LAST_MSG"
+    rmdir "$_sb_lock" 2>/dev/null || true
     return 0
   fi
 
@@ -692,6 +719,7 @@ cmd_sb_health_check() {
     ar_write_state
     ar_log "SB_FAILOVER reason=$_reason old=${_ser:-?} -> new=$_best_ser (${_best_mfr:-?})"
     echo "SB_FAILOVER: $SB_LAST_MSG"
+    rmdir "$_sb_lock" 2>/dev/null || true
     return 0
   fi
 
@@ -710,6 +738,7 @@ cmd_sb_health_check() {
   ar_log "SB_FALLBACK_TEE reason=$_reason old=${_ser:-?} -> cleared & enabled 4-way hide_strongbox"
   ar_sync_daemon
   echo "SB_FALLBACK_TEE: $SB_LAST_MSG"
+  rmdir "$_sb_lock" 2>/dev/null || true
   return 0
 }
 
@@ -914,6 +943,7 @@ cmd_use_keybox() {
     chmod 0600 "$TS/keybox.xml"
   fi
   do_reprovision
+  ar_sync_daemon
 }
 
 cmd_use_sb_keybox() {
