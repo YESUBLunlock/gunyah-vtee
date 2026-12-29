@@ -357,8 +357,10 @@ static unsigned long bp_d2i;
 static unsigned long bp_ecdsa;
 static int debug;
 static int d2i_patched;
+static int sb_leaf_patched;
 static int ecdsa_ok;
 static int sb_ecdsa_ok;
+static int sb_boot_pl;
 static int window_ms = 2000;
 static int grace_ms  = 0;
 static int armed_now;
@@ -375,16 +377,22 @@ static u32 target_uids[MAX_UIDS];
 static int target_uid_cnt;
 static struct spinlock cfg_lock;
 
-#define MAX_SIGS 8
+#define MAX_SIGS    8
+#define SB_MAX_SIGS 32
 struct sig_slot {
 	int len;
 	u8  data[RKPVB2_SIG_MAX];
 };
 static struct sig_slot sig_ring[MAX_SIGS];
 static int sig_next;
-static struct sig_slot sb_sig_ring[MAX_SIGS];
+static struct sig_slot sb_sig_ring[SB_MAX_SIGS];
 static int sb_sig_next;
 static struct spinlock sig_lock;
+
+static u8 sb_rot_vbk[32];
+static u8 sb_rot_vbh[32];
+static u8 sb_rot_ready;
+static struct spinlock rot_lock;
 
 #define MAX_TRACKED 64
 struct tracked_proc {
@@ -624,18 +632,18 @@ static void win_adjust(pid_t tgid, int extend_only, int ms)
 		mod_delayed_work_on(WORK_CPU_UNBOUND, system_wq, &win_disarm_dwork, edelay);
 }
 
-static void save_sig_to(struct sig_slot *ring, int *next_ptr, const u8 *sig, int len)
+static void save_sig_to(struct sig_slot *ring, int cap, int *next_ptr, const u8 *sig, int len)
 {
 	unsigned long flags;
 	int i;
 	if (len < 48 || len > RKPVB2_SIG_MAX)
 		return;
 	flags = _raw_spin_lock_irqsave(&sig_lock);
-	for (i = 0; i < MAX_SIGS; i++) {
+	for (i = 0; i < cap; i++) {
 		if (ring[i].len == len && my_memcmp(ring[i].data, sig, len) == 0)
 			goto out;
 	}
-	i = (*next_ptr) % MAX_SIGS;
+	i = (*next_ptr) % cap;
 	(*next_ptr)++;
 	ring[i].len = len;
 	memcpy(ring[i].data, sig, len);
@@ -654,14 +662,14 @@ static int cert_is_strongbox(const u8 *der, int len)
 	return 0;
 }
 
-static int match_sig_in(struct sig_slot *ring, const u8 *sig, int len)
+static int match_sig_in(struct sig_slot *ring, int cap, const u8 *sig, int len)
 {
 	unsigned long flags;
 	int i, ok = 0;
 	if (len < 48 || len > RKPVB2_SIG_MAX)
 		return 0;
 	flags = _raw_spin_lock_irqsave(&sig_lock);
-	for (i = 0; i < MAX_SIGS; i++) {
+	for (i = 0; i < cap; i++) {
 		if (ring[i].len == len && my_memcmp(ring[i].data, sig, len) == 0) {
 			ok = 1;
 			break;
@@ -690,9 +698,9 @@ static void bp_d2i_handler(struct perf_event *bp, struct perf_sample_data *data,
 					if (poke_u(der_uaddr, kbuf, (size_t)len) == 0) {
 						int is_sb = cert_is_strongbox(kbuf, (int)len);
 						if (is_sb)
-							save_sig_to(sb_sig_ring, &sb_sig_next, res.sig, res.sig_len);
+							save_sig_to(sb_sig_ring, SB_MAX_SIGS, &sb_sig_next, res.sig, res.sig_len);
 						else
-							save_sig_to(sig_ring, &sig_next, res.sig, res.sig_len);
+							save_sig_to(sig_ring, MAX_SIGS, &sig_next, res.sig, res.sig_len);
 						__atomic_fetch_add(&d2i_patched, 1, __ATOMIC_RELAXED);
 						if (READ_ONCE(window_ms) > 0 || is_isolated_uid(task_uid(cur))) {
 							int gms = READ_ONCE(grace_ms);
@@ -701,6 +709,30 @@ static void bp_d2i_handler(struct perf_event *bp, struct perf_sample_data *data,
 						if (READ_ONCE(debug))
 							_printk("\x01" "6rkpvb2: d2i patched %s pid=%d uid=%u len=%ld sig=%d\n",
 							        is_sb ? "sb" : "tee", task_tgid(cur), task_uid(cur), len, res.sig_len);
+					}
+				} else if (READ_ONCE(sb_rot_ready)) {
+					u8 vbk[32], vbh[32];
+					unsigned long rflags = _raw_spin_lock_irqsave(&rot_lock);
+					int rdy = sb_rot_ready;
+					if (rdy) {
+						memcpy(vbk, sb_rot_vbk, 32);
+						memcpy(vbh, sb_rot_vbh, 32);
+					}
+					_raw_spin_unlock_irqrestore(&rot_lock, rflags);
+					if (rdy && rkpvb2_process_sb_leaf_der(kbuf, (int)len, vbk, vbh,
+					                                      (unsigned int)READ_ONCE(sb_boot_pl), &res) &&
+					    res.edited) {
+						if (poke_u(der_uaddr, kbuf, (size_t)len) == 0) {
+							save_sig_to(sb_sig_ring, SB_MAX_SIGS, &sb_sig_next, res.sig, res.sig_len);
+							__atomic_fetch_add(&sb_leaf_patched, 1, __ATOMIC_RELAXED);
+							if (READ_ONCE(window_ms) > 0 || is_isolated_uid(task_uid(cur))) {
+								int gms = READ_ONCE(grace_ms);
+								win_adjust(task_tgid(cur), 1, gms > 800 ? gms : 800);
+							}
+							if (READ_ONCE(debug))
+								_printk("\x01" "6rkpvb2: sb_leaf patched pid=%d uid=%u len=%ld sig=%d\n",
+								        task_tgid(cur), task_uid(cur), len, res.sig_len);
+						}
 					}
 				}
 			}
@@ -721,8 +753,8 @@ static void bp_ecdsa_handler(struct perf_event *bp, struct perf_sample_data *dat
 	(void)bp; (void)data;
 	if (is_bp_allowed(cur) && sig_uaddr && sig_len >= 48 && sig_len <= RKPVB2_SIG_MAX) {
 		if (peek_u(sig_buf, sig_uaddr, (size_t)sig_len) == 0) {
-			int hit_tee = match_sig_in(sig_ring, sig_buf, (int)sig_len);
-			int hit_sb  = (!hit_tee) && match_sig_in(sb_sig_ring, sig_buf, (int)sig_len);
+			int hit_tee = match_sig_in(sig_ring, MAX_SIGS, sig_buf, (int)sig_len);
+			int hit_sb  = (!hit_tee) && match_sig_in(sb_sig_ring, SB_MAX_SIGS, sig_buf, (int)sig_len);
 			if (hit_tee || hit_sb) {
 				if (hit_sb)
 					__atomic_fetch_add(&sb_ecdsa_ok, 1, __ATOMIC_RELAXED);
@@ -1322,18 +1354,18 @@ static int hex_nibble(char c)
 	return -1;
 }
 
-static int sig_hex_set_ring(const char *val, struct sig_slot *ring, int *next_ptr)
+static int sig_hex_set_ring(const char *val, struct sig_slot *ring, int cap, int *next_ptr)
 {
 	unsigned long flags;
 	const char *p = val;
 	int cnt = 0, i;
 
 	flags = _raw_spin_lock_irqsave(&sig_lock);
-	for (i = 0; i < MAX_SIGS; i++)
+	for (i = 0; i < cap; i++)
 		ring[i].len = 0;
 	*next_ptr = 0;
 
-	while (p && *p && cnt < MAX_SIGS) {
+	while (p && *p && cnt < cap) {
 		int blen = 0;
 		int bad = 0;
 		while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t')
@@ -1363,13 +1395,13 @@ static int sig_hex_set_ring(const char *val, struct sig_slot *ring, int *next_pt
 	return 0;
 }
 
-static int sig_hex_get_ring(char *buf, struct sig_slot *ring)
+static int sig_hex_get_ring(char *buf, struct sig_slot *ring, int cap)
 {
 	unsigned long flags;
 	int i, j, pos = 0, emitted = 0;
 
 	flags = _raw_spin_lock_irqsave(&sig_lock);
-	for (i = 0; i < MAX_SIGS; i++) {
+	for (i = 0; i < cap; i++) {
 		if (ring[i].len < 48 || ring[i].len > RKPVB2_SIG_MAX)
 			continue;
 		if (emitted && pos < 4094)
@@ -1386,25 +1418,78 @@ static int sig_hex_get_ring(char *buf, struct sig_slot *ring)
 static int sig_hex_set(const char *val, const struct kernel_param *kp)
 {
 	(void)kp;
-	return sig_hex_set_ring(val, sig_ring, &sig_next);
+	return sig_hex_set_ring(val, sig_ring, MAX_SIGS, &sig_next);
 }
 
 static int sig_hex_get(char *buf, const struct kernel_param *kp)
 {
 	(void)kp;
-	return sig_hex_get_ring(buf, sig_ring);
+	return sig_hex_get_ring(buf, sig_ring, MAX_SIGS);
 }
 
 static int sb_sig_hex_set(const char *val, const struct kernel_param *kp)
 {
 	(void)kp;
-	return sig_hex_set_ring(val, sb_sig_ring, &sb_sig_next);
+	return sig_hex_set_ring(val, sb_sig_ring, SB_MAX_SIGS, &sb_sig_next);
 }
 
 static int sb_sig_hex_get(char *buf, const struct kernel_param *kp)
 {
 	(void)kp;
-	return sig_hex_get_ring(buf, sb_sig_ring);
+	return sig_hex_get_ring(buf, sb_sig_ring, SB_MAX_SIGS);
+}
+
+static int sb_rot_hex_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	const char *p = val;
+	u8 tmp[64];
+	int n = 0;
+	(void)kp;
+
+	while (p && *p && n < 64) {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ':' || *p == ',')
+			p++;
+		if (!*p) break;
+		{
+			int hi = hex_nibble(p[0]);
+			int lo = p[1] ? hex_nibble(p[1]) : -1;
+			if (hi < 0 || lo < 0)
+				break;
+			tmp[n++] = (u8)((hi << 4) | lo);
+			p += 2;
+		}
+	}
+	flags = _raw_spin_lock_irqsave(&rot_lock);
+	if (n == 64) {
+		memcpy(sb_rot_vbk, tmp, 32);
+		memcpy(sb_rot_vbh, tmp + 32, 32);
+		WRITE_ONCE(sb_rot_ready, 1);
+	} else {
+		memset(sb_rot_vbk, 0, 32);
+		memset(sb_rot_vbh, 0, 32);
+		WRITE_ONCE(sb_rot_ready, 0);
+	}
+	_raw_spin_unlock_irqrestore(&rot_lock, flags);
+	return 0;
+}
+
+static int sb_rot_hex_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int i, pos = 0;
+	(void)kp;
+
+	flags = _raw_spin_lock_irqsave(&rot_lock);
+	if (sb_rot_ready) {
+		for (i = 0; i < 32; i++)
+			pos += scnprintf(buf + pos, 4096 - pos, "%02x", sb_rot_vbk[i]);
+		for (i = 0; i < 32; i++)
+			pos += scnprintf(buf + pos, 4096 - pos, "%02x", sb_rot_vbh[i]);
+	}
+	_raw_spin_unlock_irqrestore(&rot_lock, flags);
+	pos += scnprintf(buf + pos, 4096 - pos, "\n");
+	return pos;
 }
 
 static const struct kernel_param_ops sig_hex_ops = {
@@ -1417,12 +1502,17 @@ static const struct kernel_param_ops sb_sig_hex_ops = {
 	.get = sb_sig_hex_get,
 };
 
-static int active_sig_count_ring(struct sig_slot *ring)
+static const struct kernel_param_ops sb_rot_hex_ops = {
+	.set = sb_rot_hex_set,
+	.get = sb_rot_hex_get,
+};
+
+static int active_sig_count_ring(struct sig_slot *ring, int cap)
 {
 	unsigned long flags;
 	int i, n = 0;
 	flags = _raw_spin_lock_irqsave(&sig_lock);
-	for (i = 0; i < MAX_SIGS; i++) {
+	for (i = 0; i < cap; i++) {
 		if (ring[i].len >= 48)
 			n++;
 	}
@@ -1504,8 +1594,10 @@ int init_module(void)
 	if (READ_ONCE(window_ms) == 0)
 		scan_running();
 
-	_printk("\x01" "6rkpvb2: loaded v3.1 bp_d2i=0x%lx bp_ecdsa=0x%lx sigs=%d sb_sigs=%d uids=%d window_ms=%d grace_ms=%d brps=%d\n",
-	        bp_d2i, bp_ecdsa, active_sig_count_ring(sig_ring), active_sig_count_ring(sb_sig_ring),
+	_printk("\x01" "6rkpvb2: loaded v3.2 bp_d2i=0x%lx bp_ecdsa=0x%lx sigs=%d sb_sigs=%d sb_rot=%d sb_pl=%d uids=%d window_ms=%d grace_ms=%d brps=%d\n",
+	        bp_d2i, bp_ecdsa, active_sig_count_ring(sig_ring, MAX_SIGS),
+	        active_sig_count_ring(sb_sig_ring, SB_MAX_SIGS),
+	        (int)READ_ONCE(sb_rot_ready), READ_ONCE(sb_boot_pl),
 	        target_uid_cnt, READ_ONCE(window_ms), READ_ONCE(grace_ms), brps_here());
 	return 0;
 }
@@ -1528,8 +1620,8 @@ void cleanup_module(void)
 		msleep(10);
 
 	disarm_all();
-	_printk("\x01" "6rkpvb2: unloaded v3.1 (d2i_patched=%d ecdsa_ok=%d sb_ecdsa_ok=%d win_arms=%d win_disarms=%d)\n",
-	        d2i_patched, ecdsa_ok, sb_ecdsa_ok, win_arms, win_disarms);
+	_printk("\x01" "6rkpvb2: unloaded v3.2 (d2i_patched=%d sb_leaf_patched=%d ecdsa_ok=%d sb_ecdsa_ok=%d win_arms=%d win_disarms=%d)\n",
+	        d2i_patched, sb_leaf_patched, ecdsa_ok, sb_ecdsa_ok, win_arms, win_disarms);
 }
 
 /* ---- Module descriptor, params, modinfo ---- */
@@ -1566,17 +1658,20 @@ struct this_mod_layout __this_module = {
 DEF_PARAM(bp_d2i,      &param_ops_ulong, 0444, &bp_d2i);
 DEF_PARAM(bp_ecdsa,    &param_ops_ulong, 0444, &bp_ecdsa);
 DEF_PARAM(debug,       &param_ops_int,   0644, &debug);
-DEF_PARAM(d2i_patched, &param_ops_int,   0444, &d2i_patched);
-DEF_PARAM(ecdsa_ok,    &param_ops_int,   0444, &ecdsa_ok);
-DEF_PARAM(sb_ecdsa_ok, &param_ops_int,   0444, &sb_ecdsa_ok);
-DEF_PARAM(window_ms,   &win_ms_ops,      0644, NULL);
-DEF_PARAM(grace_ms,    &param_ops_int,   0644, &grace_ms);
-DEF_PARAM(armed_now,   &param_ops_int,   0444, &armed_now);
-DEF_PARAM(win_arms,    &param_ops_int,   0444, &win_arms);
-DEF_PARAM(win_disarms, &param_ops_int,   0444, &win_disarms);
-DEF_PARAM(uids,        &uids_ops,        0600, NULL);
-DEF_PARAM(sig_hex,     &sig_hex_ops,     0600, NULL);
-DEF_PARAM(sb_sig_hex,  &sb_sig_hex_ops,  0600, NULL);
+DEF_PARAM(d2i_patched,     &param_ops_int,   0444, &d2i_patched);
+DEF_PARAM(sb_leaf_patched, &param_ops_int,   0444, &sb_leaf_patched);
+DEF_PARAM(ecdsa_ok,        &param_ops_int,   0444, &ecdsa_ok);
+DEF_PARAM(sb_ecdsa_ok,     &param_ops_int,   0444, &sb_ecdsa_ok);
+DEF_PARAM(sb_boot_pl,      &param_ops_int,   0644, &sb_boot_pl);
+DEF_PARAM(window_ms,       &win_ms_ops,      0644, NULL);
+DEF_PARAM(grace_ms,        &param_ops_int,   0644, &grace_ms);
+DEF_PARAM(armed_now,       &param_ops_int,   0444, &armed_now);
+DEF_PARAM(win_arms,        &param_ops_int,   0444, &win_arms);
+DEF_PARAM(win_disarms,     &param_ops_int,   0444, &win_disarms);
+DEF_PARAM(uids,            &uids_ops,        0600, NULL);
+DEF_PARAM(sig_hex,         &sig_hex_ops,     0600, NULL);
+DEF_PARAM(sb_sig_hex,      &sb_sig_hex_ops,  0600, NULL);
+DEF_PARAM(sb_rot_hex,      &sb_rot_hex_ops,  0600, NULL);
 
 static const char __modinfo_vermagic[] __attribute__((section(".modinfo"), used)) =
 	"vermagic=6.6.89-android15-8-o-4k SMP preempt mod_unload modversions aarch64";

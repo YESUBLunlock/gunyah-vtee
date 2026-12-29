@@ -49,6 +49,8 @@ if [ $? -ne 0 ] || [ -z "$SYM_OUT" ]; then
   exit 1
 fi
 
+BP_D2I=$(printf '%s\n' "$SYM_OUT" | awk -F= '$1=="BP_D2I"{print $2}')
+OFF_D2I=$(printf '%s\n' "$SYM_OUT" | awk -F= '$1=="OFF_D2I"{print $2}')
 BP_ECDSA=$(printf '%s\n' "$SYM_OUT" | awk -F= '$1=="BP_ECDSA"{print $2}')
 OFF_ECDSA=$(printf '%s\n' "$SYM_OUT" | awk -F= '$1=="OFF_ECDSA"{print $2}')
 if [ -z "$BP_ECDSA" ]; then
@@ -57,15 +59,41 @@ if [ -z "$BP_ECDSA" ]; then
   exit 1
 fi
 
+SB_HW_MODE=0
+USE_BP_D2I=0
+SB_ROT_HEX=""
+SB_BOOT_PL=0
+if [ -f "$STATE/sb_passthrough" ] && [ ! -f "$STATE/hide_strongbox" ] && [ -n "$BP_D2I" ]; then
+  SB_HW_MODE=1
+  USE_BP_D2I="$BP_D2I"
+  _vbk=""
+  _vbh=""
+  [ -s "$TS/boot_key.bin" ] && _vbk=$(od -An -tx1 -v "$TS/boot_key.bin" 2>/dev/null | tr -dc '0-9a-fA-F')
+  if [ -s "$TS/boot_hash.bin" ]; then
+    _vbh=$(od -An -tx1 -v "$TS/boot_hash.bin" 2>/dev/null | tr -dc '0-9a-fA-F')
+  else
+    _vbh=$(getprop ro.boot.vbmeta.digest 2>/dev/null | tr -dc '0-9a-fA-F')
+  fi
+  if [ "${#_vbk}" -eq 64 ] && [ "${#_vbh}" -eq 64 ]; then
+    SB_ROT_HEX="${_vbk}${_vbh}"
+  fi
+  if [ -r "$TS/security_patch.txt" ]; then
+    _sp=$(awk -F= '/^(all|boot)=/{gsub(/[^0-9]/,"",$2); if(length($2)==8){print $2; exit}}' "$TS/security_patch.txt" 2>/dev/null)
+    [ -n "$_sp" ] && SB_BOOT_PL="$_sp"
+  fi
+fi
+
 SIG_HEX=""
 SB_SIG_HEX=""
 if [ -x "$MOD/bin/vtee_provision" ]; then
   if [ -s "$TS/keybox.xml" ]; then
     SIG_HEX=$("$MOD/bin/vtee_provision" --print-rkp-sig "$TS/keybox.xml" 2>>"$LOG" | tr -dc '0-9a-fA-F,')
   fi
-  if [ ! -f "$STATE/hide_strongbox" ] && [ ! -f "$STATE/sb_passthrough" ]; then
+  if [ ! -f "$STATE/hide_strongbox" ]; then
     _sb_src=""
-    if [ -s "$TS/strongbox_keybox.xml" ]; then
+    if [ "$SB_HW_MODE" -eq 1 ]; then
+      [ -s "$STATE/sb_hw_chain.pem" ] && _sb_src="$STATE/sb_hw_chain.pem"
+    elif [ -s "$TS/strongbox_keybox.xml" ]; then
       _sb_src="$TS/strongbox_keybox.xml"
     elif [ -s "$STATE/strongbox_keybox.xml" ]; then
       _sb_src="$STATE/strongbox_keybox.xml"
@@ -90,7 +118,7 @@ if [ -r "$STATE/rkpvb2_window_ms" ]; then
   _w=$(tr -dc '0-9' < "$STATE/rkpvb2_window_ms")
   [ -n "$_w" ] && WIN_MS="$_w"
 fi
-log "zygote64=$ZPID mode=1slot-el2 off_ecdsa=$OFF_ECDSA bp_ecdsa=$BP_ECDSA sig_hex_len=${#SIG_HEX} sb_sig_hex_len=${#SB_SIG_HEX} window_ms=$WIN_MS uids=$UIDS"
+log "zygote64=$ZPID mode=$([ "$SB_HW_MODE" -eq 1 ] && echo 2slot-sbhw || echo 1slot-el2) bp_d2i=$USE_BP_D2I bp_ecdsa=$BP_ECDSA sig_hex_len=${#SIG_HEX} sb_sig_hex_len=${#SB_SIG_HEX} sb_rot_len=${#SB_ROT_HEX} sb_pl=$SB_BOOT_PL window_ms=$WIN_MS uids=$UIDS"
 
 if [ "$MODE" = "boot" ]; then
   touch "$GUARD"
@@ -101,7 +129,7 @@ if grep -q "^rkpvb2 " /proc/modules 2>/dev/null; then
   rmmod rkpvb2 2>>"$LOG" || true
 fi
 
-"$RDIR/lkmloader" "$RDIR/rkpvb2.ko" bp_d2i=0 bp_ecdsa="$BP_ECDSA" sig_hex="$SIG_HEX" sb_sig_hex="$SB_SIG_HEX" uids="$UIDS" window_ms="$WIN_MS" grace_ms=0 debug=0 >>"$LOG" 2>&1
+"$RDIR/lkmloader" "$RDIR/rkpvb2.ko" bp_d2i="$USE_BP_D2I" bp_ecdsa="$BP_ECDSA" sig_hex="$SIG_HEX" sb_sig_hex="$SB_SIG_HEX" sb_rot_hex="$SB_ROT_HEX" sb_boot_pl="$SB_BOOT_PL" uids="$UIDS" window_ms="$WIN_MS" grace_ms=0 debug=0 >>"$LOG" 2>&1
 RC=$?
 log "lkmloader_rc=$RC"
 
@@ -115,7 +143,7 @@ if grep -q "^rkpvb2 " /proc/modules 2>/dev/null; then
     sleep 0.25
     _v=$((_v + 1))
   done
-  if [ -s "$APPS_FILE" ]; then
+  if [ "$SB_HW_MODE" -eq 0 ] && [ -s "$APPS_FILE" ]; then
     "$MOD/bin/vtee_provision" --only-patchlist "$APPS_FILE" >>"$LOG" 2>&1 || log "WARN: failed to set EL2 patchlist"
   else
     "$MOD/bin/vtee_provision" --only-clear-patchlist >>"$LOG" 2>&1 || true

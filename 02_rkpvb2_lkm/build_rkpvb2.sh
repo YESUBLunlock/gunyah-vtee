@@ -25,7 +25,7 @@ clang -target aarch64-linux-gnu -O2 -Wall -Wextra -Werror \
 ld.lld -r -T "$DIR/module.lds" "$BUILD/rkpvb2.o" -o "$BUILD/rkpvb2.ko"
 KO="$BUILD/rkpvb2.ko"
 
-echo "[2/4] Verifying ZERO FP/NEON, ZERO x18, and 18 kCFI hashes..."
+echo "[2/4] Verifying ZERO FP/NEON, ZERO x18, and 20 kCFI hashes..."
 FP=$(llvm-objdump -d "$KO" | awk '/^[[:space:]]+[0-9a-f]+:/ { $1=""; $2=""; print }' | grep -E '\b(fmov|fadd|fsub|fmul|ld1|st1|dup|movi|eor\.|and\.|v[0-9]+\.|q[0-9]+|d[0-9]+|s[0-9]+)\b' || true)
 [ -z "$FP" ] && echo "  OK: ZERO_FP_NEON" || { echo "FAIL FP: $FP"; exit 1; }
 
@@ -52,6 +52,7 @@ want = {
     'win_ms_set': 0x63fa7f9c, 'win_ms_get': 0xc64c3dfc,
     'sig_hex_set': 0x63fa7f9c, 'sig_hex_get': 0xc64c3dfc,
     'sb_sig_hex_set': 0x63fa7f9c, 'sb_sig_hex_get': 0xc64c3dfc,
+    'sb_rot_hex_set': 0x63fa7f9c, 'sb_rot_hex_get': 0xc64c3dfc,
     'win_arm_fn': 0xb86001b6, 'win_disarm_fn': 0xb86001b6,
 }
 found = 0

@@ -130,19 +130,44 @@ rkpvb2_is_1slot() {
 sync_rkpvb2_sig() {
   _sh=""
   _sbsh=""
+  _sbrot=""
+  _sbpl=0
   if [ -s "$TS/keybox.xml" ]; then
     _sh=$("$PROV" --print-rkp-sig "$TS/keybox.xml" 2>/dev/null | tr -dc '0-9a-fA-F,' || true)
   fi
-  if [ ! -f "$STATE/hide_strongbox" ] && [ ! -f "$STATE/sb_passthrough" ]; then
-    _sb_src=""
-    if [ -s "$TS/strongbox_keybox.xml" ]; then
-      _sb_src="$TS/strongbox_keybox.xml"
-    elif [ -s "$STATE/strongbox_keybox.xml" ]; then
-      _sb_src="$STATE/strongbox_keybox.xml"
+  if [ ! -f "$STATE/hide_strongbox" ]; then
+    if [ -f "$STATE/sb_passthrough" ]; then
+      [ -s "$STATE/sb_hw_chain.pem" ] && _sbsh=$("$PROV" --print-rkp-sig "$STATE/sb_hw_chain.pem" 2>/dev/null | tr -dc '0-9a-fA-F,' || true)
+      _vbk=""
+      _vbh=""
+      [ -s "$TS/boot_key.bin" ] && _vbk=$(od -An -tx1 -v "$TS/boot_key.bin" 2>/dev/null | tr -dc '0-9a-fA-F')
+      if [ -s "$TS/boot_hash.bin" ]; then
+        _vbh=$(od -An -tx1 -v "$TS/boot_hash.bin" 2>/dev/null | tr -dc '0-9a-fA-F')
+      else
+        _vbh=$(getprop ro.boot.vbmeta.digest 2>/dev/null | tr -dc '0-9a-fA-F')
+      fi
+      [ "${#_vbk}" -eq 64 ] && [ "${#_vbh}" -eq 64 ] && _sbrot="${_vbk}${_vbh}"
+      if [ -r "$TS/security_patch.txt" ]; then
+        _sp=$(awk -F= '/^(all|boot)=/{gsub(/[^0-9]/,"",$2); if(length($2)==8){print $2; exit}}' "$TS/security_patch.txt" 2>/dev/null)
+        [ -n "$_sp" ] && _sbpl="$_sp"
+      fi
+    else
+      _sb_src=""
+      if [ -s "$TS/strongbox_keybox.xml" ]; then
+        _sb_src="$TS/strongbox_keybox.xml"
+      elif [ -s "$STATE/strongbox_keybox.xml" ]; then
+        _sb_src="$STATE/strongbox_keybox.xml"
+      fi
+      if [ -n "$_sb_src" ]; then
+        _sbsh=$("$PROV" --print-rkp-sig "$_sb_src" 2>/dev/null | tr -dc '0-9a-fA-F,' || true)
+      fi
     fi
-    if [ -n "$_sb_src" ]; then
-      _sbsh=$("$PROV" --print-rkp-sig "$_sb_src" 2>/dev/null | tr -dc '0-9a-fA-F,' || true)
-    fi
+  fi
+  if [ -w /sys/module/rkpvb2/parameters/sb_rot_hex ]; then
+    printf '%s\n' "$_sbrot" > /sys/module/rkpvb2/parameters/sb_rot_hex 2>/dev/null || true
+  fi
+  if [ -w /sys/module/rkpvb2/parameters/sb_boot_pl ]; then
+    printf '%s\n' "$_sbpl" > /sys/module/rkpvb2/parameters/sb_boot_pl 2>/dev/null || true
   fi
   if [ -w /sys/module/rkpvb2/parameters/sb_sig_hex ]; then
     [ -w /sys/module/rkpvb2/parameters/sig_hex ] && printf '%s\n' "$_sh" > /sys/module/rkpvb2/parameters/sig_hex 2>/dev/null || true
@@ -238,7 +263,7 @@ cmd_status() {
   [ -s "$STATE/sb_hw_chain.pem" ] && _sb_hw=$("$KBINFO" "$STATE/sb_hw_chain.pem" 2>/dev/null || echo '{"ok":false}')
 
   _r2_loaded="false"
-  _r2_d2i=0; _r2_ecdsa=0; _r2_sbecdsa=0; _r2_dbg=0; _r2_uids=""
+  _r2_d2i=0; _r2_sbleaf=0; _r2_ecdsa=0; _r2_sbecdsa=0; _r2_dbg=0; _r2_uids=""
   _r2_win=2000; _r2_grace=0; _r2_armed=0; _r2_warms=0; _r2_wdis=0
   _r2_slots=0; _r2_sigbytes=0; _r2_sbsigbytes=0
   if [ -r "$STATE/rkpvb2_window_ms" ]; then
@@ -249,6 +274,7 @@ cmd_status() {
     _r2_loaded="true"
     _p="/sys/module/rkpvb2/parameters"
     read -r _r2_d2i < "$_p/d2i_patched" 2>/dev/null || _r2_d2i=0
+    read -r _r2_sbleaf < "$_p/sb_leaf_patched" 2>/dev/null || _r2_sbleaf=0
     read -r _r2_ecdsa < "$_p/ecdsa_ok" 2>/dev/null || _r2_ecdsa=0
     read -r _r2_sbecdsa < "$_p/sb_ecdsa_ok" 2>/dev/null || _r2_sbecdsa=0
     read -r _r2_dbg < "$_p/debug" 2>/dev/null || _r2_dbg=0
@@ -299,11 +325,11 @@ cmd_status() {
   _sb_gd="true"; [ "$AR_SB_GUARD" = "0" ] && _sb_gd="false"
   _ar_alive="false"; ar_daemon_alive && _ar_alive="true"
 
-  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"sb_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"sb_hw_chain":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"sb_sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"sb_ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"sb_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s","sb_guard":%s,"sb_last_check":%s,"sb_last_result":"%s","sb_last_msg":"%s"}}\n' \
+  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"sb_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"sb_hw_chain":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"sb_sig_bytes":%s,"d2i_patched":%s,"sb_leaf_patched":%s,"ecdsa_ok":%s,"sb_ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"sb_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s","sb_guard":%s,"sb_last_check":%s,"sb_last_result":"%s","sb_last_msg":"%s"}}\n' \
     "$_today" "$(jstr "$_fp")" \
     "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_sbecca:-0}" "${_sbeccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "$_rkp_bit" "$_sb_bit" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
     "$_kb" "$_sb_kb" "$_sb_hw" \
-    "$_r2_loaded" "$_r2_avail" "$_r2_helper" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_sbsigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_sbecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
+    "$_r2_loaded" "$_r2_avail" "$_r2_helper" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_sbsigbytes:-0}" "${_r2_d2i:-0}" "${_r2_sbleaf:-0}" "${_r2_ecdsa:-0}" "${_r2_sbecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
     "$_f_rkpp" "$_f_sbpass" "$_f_hsb" "$_sp_line" \
     "$_ar_en" "${AR_DAYS:-2}" "$_ar_alive" "${AR_LAST_CHECK:-0}" "${AR_LAST_OK:-0}" "$(jstr "$AR_LAST_RES")" "$(jstr "$AR_LAST_MSG")" \
     "$_sb_gd" "${SB_LAST_CHECK:-0}" "$(jstr "$SB_LAST_RES")" "$(jstr "$SB_LAST_MSG")"
@@ -328,6 +354,14 @@ cmd_set_sb_pass() {
     ar_log "CONFIG sb_passthrough=0 (restored vTEE StrongBox)"
   fi
   do_reprovision
+  if grep -q "^rkpvb2 " /proc/modules 2>/dev/null; then
+    _want_2slot=0
+    [ -f "$STATE/sb_passthrough" ] && [ ! -f "$STATE/hide_strongbox" ] && _want_2slot=1
+    _cur_d2i=$(cat /sys/module/rkpvb2/parameters/bp_d2i 2>/dev/null || echo 0)
+    if { [ "$_want_2slot" -eq 1 ] && [ "$_cur_d2i" = "0" ]; } || { [ "$_want_2slot" -eq 0 ] && [ "$_cur_d2i" != "0" ]; }; then
+      rkpvb2_dispatch load >/dev/null 2>&1 || true
+    fi
+  fi
 }
 
 sync_hide_sb_files() {

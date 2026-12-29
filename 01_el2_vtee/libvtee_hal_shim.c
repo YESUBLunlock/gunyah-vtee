@@ -574,7 +574,11 @@ static binder_status_t vtee_km_onTransact(
         }
         if (sb_pass != 0) {
             shim_log(ANDROID_LOG_INFO, "strongbox hw passthrough -> real chip code=%u", code);
-            return g_orig_km_on_transact(binder, code, in, out);
+            binder_status_t bst = g_orig_km_on_transact(binder, code, in, out);
+            if (bst == STATUS_OK && out != NULL) {
+                vtee_patch_kc_response(out, 1);
+            }
+            return bst;
         }
     }
     if (g_ndk_ready && (code == KM_TXN_IMPORT_KEY ||
