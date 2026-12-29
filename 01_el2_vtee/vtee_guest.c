@@ -1780,7 +1780,10 @@ int main(void) {
                 p2.allowlist_count = g_allowlist_count;
                 p2.hide_strongbox = cfg.hide_strongbox;
                 p2.patchlist_count = g_patchlist_count;
-                p2.rkp_patch_ready = (ec_ca.rkp_patched_der != NULL) ? 1u : 0u;
+                p2.rkp_patch_ready = (ec_ca.rkp_patched_der ? 1u : 0u) |
+                                     (sb_ec_ca.rkp_patched_der ? 2u : 0u) |
+                                     (rsa_ca.rkp_patched_der ? 4u : 0u) |
+                                     (sb_rsa_ca.rkp_patched_der ? 8u : 0u);
                 send_resp(cfd, VTEE_OP_PING_V2, VTEE_STATUS_OK, &p2, sizeof(p2));
             }
         } else if (req_hdr.op == VTEE_OP_SET_CONFIG && req_hdr.payload_len == sizeof(vtee_config_req_t)) {

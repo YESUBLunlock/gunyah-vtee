@@ -58,8 +58,22 @@ if [ -z "$BP_ECDSA" ]; then
 fi
 
 SIG_HEX=""
-if [ -s "$TS/keybox.xml" ] && [ -x "$MOD/bin/vtee_provision" ]; then
-  SIG_HEX=$("$MOD/bin/vtee_provision" --print-rkp-sig "$TS/keybox.xml" 2>>"$LOG" | tr -dc '0-9a-fA-F')
+SB_SIG_HEX=""
+if [ -x "$MOD/bin/vtee_provision" ]; then
+  if [ -s "$TS/keybox.xml" ]; then
+    SIG_HEX=$("$MOD/bin/vtee_provision" --print-rkp-sig "$TS/keybox.xml" 2>>"$LOG" | tr -dc '0-9a-fA-F,')
+  fi
+  if [ ! -f "$STATE/hide_strongbox" ] && [ ! -f "$STATE/sb_passthrough" ]; then
+    _sb_src=""
+    if [ -s "$TS/strongbox_keybox.xml" ]; then
+      _sb_src="$TS/strongbox_keybox.xml"
+    elif [ -s "$STATE/strongbox_keybox.xml" ]; then
+      _sb_src="$STATE/strongbox_keybox.xml"
+    fi
+    if [ -n "$_sb_src" ]; then
+      SB_SIG_HEX=$("$MOD/bin/vtee_provision" --print-rkp-sig "$_sb_src" 2>>"$LOG" | tr -dc '0-9a-fA-F,')
+    fi
+  fi
 fi
 
 UIDS=""
@@ -76,7 +90,7 @@ if [ -r "$STATE/rkpvb2_window_ms" ]; then
   _w=$(tr -dc '0-9' < "$STATE/rkpvb2_window_ms")
   [ -n "$_w" ] && WIN_MS="$_w"
 fi
-log "zygote64=$ZPID mode=1slot-el2 off_ecdsa=$OFF_ECDSA bp_ecdsa=$BP_ECDSA sig_hex_len=${#SIG_HEX} window_ms=$WIN_MS uids=$UIDS"
+log "zygote64=$ZPID mode=1slot-el2 off_ecdsa=$OFF_ECDSA bp_ecdsa=$BP_ECDSA sig_hex_len=${#SIG_HEX} sb_sig_hex_len=${#SB_SIG_HEX} window_ms=$WIN_MS uids=$UIDS"
 
 if [ "$MODE" = "boot" ]; then
   touch "$GUARD"
@@ -87,7 +101,7 @@ if grep -q "^rkpvb2 " /proc/modules 2>/dev/null; then
   rmmod rkpvb2 2>>"$LOG" || true
 fi
 
-"$RDIR/lkmloader" "$RDIR/rkpvb2.ko" bp_d2i=0 bp_ecdsa="$BP_ECDSA" sig_hex="$SIG_HEX" uids="$UIDS" window_ms="$WIN_MS" grace_ms=0 debug=0 >>"$LOG" 2>&1
+"$RDIR/lkmloader" "$RDIR/rkpvb2.ko" bp_d2i=0 bp_ecdsa="$BP_ECDSA" sig_hex="$SIG_HEX" sb_sig_hex="$SB_SIG_HEX" uids="$UIDS" window_ms="$WIN_MS" grace_ms=0 debug=0 >>"$LOG" 2>&1
 RC=$?
 log "lkmloader_rc=$RC"
 

@@ -128,9 +128,31 @@ rkpvb2_is_1slot() {
 }
 
 sync_rkpvb2_sig() {
-  if [ -w /sys/module/rkpvb2/parameters/sig_hex ] && [ -s "$TS/keybox.xml" ]; then
-    _sh=$("$PROV" --print-rkp-sig "$TS/keybox.xml" 2>/dev/null | tr -dc '0-9a-fA-F' || true)
-    printf '%s\n' "$_sh" > /sys/module/rkpvb2/parameters/sig_hex 2>/dev/null || true
+  _sh=""
+  _sbsh=""
+  if [ -s "$TS/keybox.xml" ]; then
+    _sh=$("$PROV" --print-rkp-sig "$TS/keybox.xml" 2>/dev/null | tr -dc '0-9a-fA-F,' || true)
+  fi
+  if [ ! -f "$STATE/hide_strongbox" ] && [ ! -f "$STATE/sb_passthrough" ]; then
+    _sb_src=""
+    if [ -s "$TS/strongbox_keybox.xml" ]; then
+      _sb_src="$TS/strongbox_keybox.xml"
+    elif [ -s "$STATE/strongbox_keybox.xml" ]; then
+      _sb_src="$STATE/strongbox_keybox.xml"
+    fi
+    if [ -n "$_sb_src" ]; then
+      _sbsh=$("$PROV" --print-rkp-sig "$_sb_src" 2>/dev/null | tr -dc '0-9a-fA-F,' || true)
+    fi
+  fi
+  if [ -w /sys/module/rkpvb2/parameters/sb_sig_hex ]; then
+    [ -w /sys/module/rkpvb2/parameters/sig_hex ] && printf '%s\n' "$_sh" > /sys/module/rkpvb2/parameters/sig_hex 2>/dev/null || true
+    printf '%s\n' "$_sbsh" > /sys/module/rkpvb2/parameters/sb_sig_hex 2>/dev/null || true
+  elif [ -w /sys/module/rkpvb2/parameters/sig_hex ]; then
+    _comb="$_sh"
+    if [ -n "$_sbsh" ]; then
+      _comb="${_comb:+$_comb,}$_sbsh"
+    fi
+    printf '%s\n' "$_comb" > /sys/module/rkpvb2/parameters/sig_hex 2>/dev/null || true
   fi
 }
 
@@ -216,9 +238,9 @@ cmd_status() {
   [ -s "$STATE/sb_hw_chain.pem" ] && _sb_hw=$("$KBINFO" "$STATE/sb_hw_chain.pem" 2>/dev/null || echo '{"ok":false}')
 
   _r2_loaded="false"
-  _r2_d2i=0; _r2_ecdsa=0; _r2_dbg=0; _r2_uids=""
+  _r2_d2i=0; _r2_ecdsa=0; _r2_sbecdsa=0; _r2_dbg=0; _r2_uids=""
   _r2_win=2000; _r2_grace=0; _r2_armed=0; _r2_warms=0; _r2_wdis=0
-  _r2_slots=0; _r2_sigbytes=0
+  _r2_slots=0; _r2_sigbytes=0; _r2_sbsigbytes=0
   if [ -r "$STATE/rkpvb2_window_ms" ]; then
     read -r _wtmp < "$STATE/rkpvb2_window_ms" 2>/dev/null || true
     case "$_wtmp" in ''|*[!0-9]*) ;; *) _r2_win="$_wtmp" ;; esac
@@ -228,6 +250,7 @@ cmd_status() {
     _p="/sys/module/rkpvb2/parameters"
     read -r _r2_d2i < "$_p/d2i_patched" 2>/dev/null || _r2_d2i=0
     read -r _r2_ecdsa < "$_p/ecdsa_ok" 2>/dev/null || _r2_ecdsa=0
+    read -r _r2_sbecdsa < "$_p/sb_ecdsa_ok" 2>/dev/null || _r2_sbecdsa=0
     read -r _r2_dbg < "$_p/debug" 2>/dev/null || _r2_dbg=0
     read -r _r2_uids < "$_p/uids" 2>/dev/null || _r2_uids=""
     read -r _r2_win < "$_p/window_ms" 2>/dev/null || true
@@ -239,7 +262,13 @@ cmd_status() {
     [ "$_r2_bpd2i" = "0" ] && _r2_slots=1 || _r2_slots=2
     if [ -r "$_p/sig_hex" ]; then
       read -r _r2_sh < "$_p/sig_hex" 2>/dev/null || _r2_sh=""
-      _r2_sigbytes=$((${#_r2_sh} / 2))
+      _r2_sh_c=$(printf '%s' "$_r2_sh" | tr -dc '0-9a-fA-F')
+      _r2_sigbytes=$((${#_r2_sh_c} / 2))
+    fi
+    if [ -r "$_p/sb_sig_hex" ]; then
+      read -r _r2_sbsh < "$_p/sb_sig_hex" 2>/dev/null || _r2_sbsh=""
+      _r2_sbsh_c=$(printf '%s' "$_r2_sbsh" | tr -dc '0-9a-fA-F')
+      _r2_sbsigbytes=$((${#_r2_sbsh_c} / 2))
     fi
   fi
   _r2_auto="false"; [ -f "$STATE/rkpvb2_autoload" ] && _r2_auto="true"
@@ -270,11 +299,11 @@ cmd_status() {
   _sb_gd="true"; [ "$AR_SB_GUARD" = "0" ] && _sb_gd="false"
   _ar_alive="false"; ar_daemon_alive && _ar_alive="true"
 
-  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"sb_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"sb_hw_chain":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"sb_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s","sb_guard":%s,"sb_last_check":%s,"sb_last_result":"%s","sb_last_msg":"%s"}}\n' \
+  printf '{"today":"%s","fingerprint":"%s","vm":{"ok":%s,"rtt":"%s","ec_ca":%s,"ec_certs":%s,"sb_ec_ca":%s,"sb_ec_certs":%s,"allowlist":%s,"patchlist":%s,"rkp_patch":%s,"patch":"%s","rkp_pass":%s,"sb_pass":%s,"hide_sb":%s,"sign_count":%s,"rss_kb":%s},"keybox":%s,"sb_keybox":%s,"sb_hw_chain":%s,"rkpvb2":{"loaded":%s,"available":%s,"helper":%s,"slots":%s,"sig_bytes":%s,"sb_sig_bytes":%s,"d2i_patched":%s,"ecdsa_ok":%s,"sb_ecdsa_ok":%s,"debug":%s,"uids":"%s","window_ms":%s,"grace_ms":%s,"armed_now":%s,"win_arms":%s,"win_disarms":%s,"autoload":%s,"last_result":"%s","tainted":%s},"flags":{"rkp_passthrough":%s,"sb_passthrough":%s,"hide_strongbox":%s,"security_patch":"%s"},"auto_renew":{"enabled":%s,"days":%s,"daemon":%s,"last_check":%s,"last_ok":%s,"last_result":"%s","last_msg":"%s","sb_guard":%s,"sb_last_check":%s,"sb_last_result":"%s","sb_last_msg":"%s"}}\n' \
     "$_today" "$(jstr "$_fp")" \
     "$_vm_ok" "$_rtt" "${_ecca:-0}" "${_eccerts:-0}" "${_sbecca:-0}" "${_sbeccerts:-0}" "${_al:-0}" "${_pl:-0}" "${_rkppatch:-0}" "$_patch" "$_rkp_bit" "$_sb_bit" "${_hidesb:-0}" "${_sc:-0}" "${_rss:-0}" \
     "$_kb" "$_sb_kb" "$_sb_hw" \
-    "$_r2_loaded" "$_r2_avail" "$_r2_helper" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
+    "$_r2_loaded" "$_r2_avail" "$_r2_helper" "${_r2_slots:-0}" "${_r2_sigbytes:-0}" "${_r2_sbsigbytes:-0}" "${_r2_d2i:-0}" "${_r2_ecdsa:-0}" "${_r2_sbecdsa:-0}" "${_r2_dbg:-0}" "$_r2_uids" "${_r2_win:-2000}" "${_r2_grace:-0}" "${_r2_armed:-0}" "${_r2_warms:-0}" "${_r2_wdis:-0}" "$_r2_auto" "$(jstr "$_r2_res")" "${_tainted:-0}" \
     "$_f_rkpp" "$_f_sbpass" "$_f_hsb" "$_sp_line" \
     "$_ar_en" "${AR_DAYS:-2}" "$_ar_alive" "${AR_LAST_CHECK:-0}" "${AR_LAST_OK:-0}" "$(jstr "$AR_LAST_RES")" "$(jstr "$AR_LAST_MSG")" \
     "$_sb_gd" "${SB_LAST_CHECK:-0}" "$(jstr "$SB_LAST_RES")" "$(jstr "$SB_LAST_MSG")"
@@ -1146,7 +1175,7 @@ rkpvb2_helper_alive() {
   [ -p "$STATE/lkm_ipc/req.fifo" ] || return 1
   read -r _hp < "$STATE/rkpvb2_helper.pid" 2>/dev/null || return 1
   [ -n "$_hp" ] && [ -r "/proc/$_hp/cmdline" ] || return 1
-  tr '\0' ' ' < "/proc/$_hp/cmdline" 2>/dev/null | grep -q "rkpvb2/helper.sh" || return 1
+  grep -qa "rkpvb2/helper.sh" "/proc/$_hp/cmdline" 2>/dev/null || return 1
   _hs=$(awk '/^Seccomp:/{print $2}' "/proc/$_hp/status" 2>/dev/null)
   [ "$_hs" = "0" ] || return 1
   return 0

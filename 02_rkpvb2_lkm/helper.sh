@@ -20,7 +20,7 @@ chmod 0700 "$STATE" "$IPC"
 if [ -r "$PIDFILE" ]; then
   read -r _old < "$PIDFILE" 2>/dev/null || _old=""
   if [ -n "$_old" ] && [ "$_old" != "$$" ] && [ -r "/proc/$_old/cmdline" ] && \
-     tr '\0' ' ' < "/proc/$_old/cmdline" 2>/dev/null | grep -q "rkpvb2/helper.sh"; then
+     grep -qa "rkpvb2/helper.sh" "/proc/$_old/cmdline" 2>/dev/null; then
     exit 0
   fi
 fi

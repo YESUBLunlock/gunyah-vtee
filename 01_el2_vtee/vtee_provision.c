@@ -452,6 +452,25 @@ static int send_pkg_list_file(uint32_t cid, uint32_t port, uint16_t op, const ch
     return 0;
 }
 
+static void print_rkp_sig_from_x509(X509 *xc, int *printed) {
+    if (!xc) return;
+    int dlen = i2d_X509(xc, NULL);
+    if (dlen <= 0 || dlen > 2048) return;
+    uint8_t *der = (uint8_t *)malloc((size_t)dlen);
+    uint8_t *dp = der;
+    if (der && i2d_X509(xc, &dp) == dlen) {
+        struct rkpvb2_der_res rres;
+        if (rkpvb2_process_cert_der(der, dlen, &rres) && rres.edited && rres.sig_len > 0) {
+            if (*printed > 0) printf(",");
+            for (int i = 0; i < rres.sig_len; i++) {
+                printf("%02x", rres.sig[i]);
+            }
+            (*printed)++;
+        }
+    }
+    free(der);
+}
+
 static int print_rkp_sig_from_keybox(const char *path) {
     size_t xml_len = 0;
     char *xml = read_entire_file(path, &xml_len);
@@ -459,59 +478,53 @@ static int print_rkp_sig_from_keybox(const char *path) {
         fprintf(stderr, "Failed to read keybox: %s\n", path);
         return 1;
     }
+    int printed = 0;
+    int saw_xml_key = 0;
     const char *cur = xml;
     while ((cur = strstr(cur, "<Key")) != NULL) {
         if (!isspace((unsigned char)cur[4]) && cur[4] != '>') {
             cur += 4;
             continue;
         }
+        saw_xml_key = 1;
         const char *tag_end = strchr(cur, '>');
         const char *key_end = strstr(cur, "</Key>");
         if (!tag_end || !key_end || tag_end > key_end) break;
 
-        int is_ec = 0;
-        for (const char *p = cur; p < tag_end; p++) {
-            if (strncasecmp(p, "ecdsa", 5) == 0) { is_ec = 1; break; }
-        }
-        if (!is_ec) {
-            cur = key_end + 6;
-            continue;
-        }
-
         const char *c_open = strstr(tag_end, "<Certificate");
-        if (!c_open || c_open > key_end) break;
-        const char *c_gt = strchr(c_open, '>');
-        const char *c_close = c_gt ? strstr(c_gt + 1, "</Certificate>") : NULL;
-        if (!c_gt || !c_close || c_close > key_end) break;
-
-        size_t c_pem_len = 0;
-        char *c_pem = normalize_pem(c_gt + 1, (size_t)(c_close - (c_gt + 1)), &c_pem_len);
-        if (c_pem) {
-            BIO *bio = BIO_new_mem_buf(c_pem, (int)c_pem_len);
-            X509 *xc = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
-            BIO_free(bio);
-            free(c_pem);
-            if (xc) {
-                int dlen = i2d_X509(xc, NULL);
-                if (dlen > 0 && dlen <= 2048) {
-                    uint8_t *der = (uint8_t *)malloc((size_t)dlen);
-                    uint8_t *dp = der;
-                    if (der && i2d_X509(xc, &dp) == dlen) {
-                        struct rkpvb2_der_res rres;
-                        if (rkpvb2_process_cert_der(der, dlen, &rres) && rres.edited && rres.sig_len > 0) {
-                            for (int i = 0; i < rres.sig_len; i++) {
-                                printf("%02x", rres.sig[i]);
-                            }
-                            printf("\n");
-                        }
+        if (c_open && c_open < key_end) {
+            const char *c_gt = strchr(c_open, '>');
+            const char *c_close = c_gt ? strstr(c_gt + 1, "</Certificate>") : NULL;
+            if (c_gt && c_close && c_close < key_end) {
+                size_t c_pem_len = 0;
+                char *c_pem = normalize_pem(c_gt + 1, (size_t)(c_close - (c_gt + 1)), &c_pem_len);
+                if (c_pem) {
+                    BIO *bio = BIO_new_mem_buf(c_pem, (int)c_pem_len);
+                    X509 *xc = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+                    BIO_free(bio);
+                    free(c_pem);
+                    if (xc) {
+                        print_rkp_sig_from_x509(xc, &printed);
+                        X509_free(xc);
                     }
-                    free(der);
                 }
-                X509_free(xc);
             }
         }
-        break;
+        cur = key_end + 6;
     }
+
+    /* Fallback: plain PEM certificate chain (e.g. sb_hw_chain.pem) */
+    if (!saw_xml_key && strstr(xml, "-----BEGIN CERTIFICATE-----") != NULL) {
+        BIO *bio = BIO_new_mem_buf(xml, (int)xml_len);
+        X509 *xc = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+        BIO_free(bio);
+        if (xc) {
+            print_rkp_sig_from_x509(xc, &printed);
+            X509_free(xc);
+        }
+    }
+
+    if (printed > 0) printf("\n");
     OPENSSL_cleanse(xml, xml_len);
     free(xml);
     return 0;
@@ -582,7 +595,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else {
-            fprintf(stderr, "Usage: %s [--keybox path] [--strongbox-keybox path] [--allowlist path] [--rkp-patchlist path|--clear-patchlist|--only-patchlist path|--only-clear-patchlist] [--print-rkp-sig path] [--boot-key path] [--boot-hash path|--boot-hash-hex hex] [--patch path] [--os-version 160000] [--strongbox-subca] [--rkp-passthrough] [--sb-passthrough] [--hide-strongbox] [--cid 10] [--port 5000]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--keybox path] [--strongbox-keybox path] [--allowlist path] [--rkp-patchlist path|--clear-patchlist|--only-patchlist path|--only-clear-patchlist] [--print-rkp-sig path] [--boot-key path] [--boot-hash path|--boot-hash-hex hex] [--patch path] [--os-version 160000] [--strongbox-subca] [--rkp-passthrough] [--hide-strongbox] [--cid 10] [--port 5000]\n", argv[0]);
             return 2;
         }
     }

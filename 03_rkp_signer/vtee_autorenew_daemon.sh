@@ -22,7 +22,7 @@ mkdir -p "$STATE"
 if [ -r "$PIDFILE" ]; then
   read -r _old < "$PIDFILE" 2>/dev/null || _old=""
   if [ -n "$_old" ] && [ "$_old" != "$$" ] && [ -r "/proc/$_old/cmdline" ] && \
-     tr '\0' ' ' < "/proc/$_old/cmdline" 2>/dev/null | grep -q "vtee_autorenew_daemon"; then
+     grep -qa "vtee_autorenew_daemon" "/proc/$_old/cmdline" 2>/dev/null; then
     exit 0
   fi
 fi
