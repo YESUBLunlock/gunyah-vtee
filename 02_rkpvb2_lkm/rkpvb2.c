@@ -679,6 +679,8 @@ static int match_sig_in(struct sig_slot *ring, int cap, const u8 *sig, int len)
 	return ok;
 }
 
+static int active_sig_count_ring(struct sig_slot *ring, int cap);
+
 /* ---- Breakpoint Handler 0: d2i_X509(X509 **px, const u8 **inp, long len) ---- */
 static void bp_d2i_handler(struct perf_event *bp, struct perf_sample_data *data,
                            struct pt_regs *regs)
@@ -695,8 +697,11 @@ static void bp_d2i_handler(struct perf_event *bp, struct perf_sample_data *data,
 		if (peek_u(&der_uaddr, inp_ptr, sizeof(der_uaddr)) == 0 && der_uaddr) {
 			if (peek_u(kbuf, der_uaddr, (size_t)len) == 0) {
 				if (rkpvb2_process_cert_der(kbuf, (int)len, &res) && res.edited) {
-					if (poke_u(der_uaddr, kbuf, (size_t)len) == 0) {
-						int is_sb = cert_is_strongbox(kbuf, (int)len);
+					int is_sb = cert_is_strongbox(kbuf, (int)len);
+					/* When TEE keybox is native green (sig_hex empty) and we are in 2-slot SB-HW mode,
+					 * only rewrite StrongBox OID .30 certs so legacy persisted TEE sentinel chains stay immutable. */
+					if ((is_sb || active_sig_count_ring(sig_ring, MAX_SIGS) > 0 || !READ_ONCE(sb_rot_ready)) &&
+					    poke_u(der_uaddr, kbuf, (size_t)len) == 0) {
 						if (is_sb)
 							save_sig_to(sb_sig_ring, SB_MAX_SIGS, &sb_sig_next, res.sig, res.sig_len);
 						else
